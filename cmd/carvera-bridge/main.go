@@ -25,7 +25,7 @@ func envOr(key, fallback string) string {
 }
 
 func main() {
-	transportAddr := flag.String("transport", envOr("CARVERA_TRANSPORT", ""), "tcp://host:port (auto-discovers UDP 3333 if empty)")
+	transportAddr := flag.String("transport", envOr("CARVERA_TRANSPORT", ""), "tcp://host:port or serial:///dev/ttyCarvera?baud=115200 (auto-discovers UDP 3333 if empty)")
 	listenAddr := flag.String("listen", envOr("CARVERA_LISTEN", ":8080"), "HTTP API listen address")
 	token := flag.String("token", envOr("CARVERA_TOKEN", ""), "Bearer token for mutating API endpoints")
 	relayAddr := flag.String("relay", envOr("CARVERA_RELAY", ""), "Optional TCP relay address (e.g. :2222)")
@@ -48,7 +48,16 @@ func main() {
 		log.Printf("discovered %s at %s", name, addr)
 	}
 
-	tr := transport.NewTCPTransport(addr)
+	var tr transport.Transport
+	if transport.IsSerialAddr(addr) {
+		st, err := transport.NewSerialTransport(addr)
+		if err != nil {
+			log.Fatalf("invalid serial transport: %v", err)
+		}
+		tr = st
+	} else {
+		tr = transport.NewTCPTransport(addr)
+	}
 	mgr := machine.NewManager(tr, *safeMode)
 	if err := mgr.Connect(ctx); err != nil {
 		log.Printf("warning: initial connect failed (%v); will retry in background", err)
