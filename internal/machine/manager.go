@@ -442,6 +442,26 @@ func (m *Manager) DownloadFile(rawPath string) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func checkFirmwareLinesError(action string, lines []string) error {
+	for _, raw := range lines {
+		l := strings.TrimSpace(raw)
+		if l == "" {
+			continue
+		}
+		lower := strings.ToLower(l)
+		if strings.HasPrefix(lower, "error") ||
+			strings.Contains(lower, "unknown command") ||
+			strings.Contains(lower, "not found") ||
+			strings.Contains(lower, "no such file") ||
+			strings.Contains(lower, "cannot ") ||
+			strings.Contains(lower, "failed") ||
+			strings.Contains(lower, "already playing") {
+			return fmt.Errorf("%s failed: %s", action, l)
+		}
+	}
+	return nil
+}
+
 func (m *Manager) DeleteGcode(rawPath string) error {
 	clean, err := ValidateGcodePath(rawPath)
 	if err != nil {
@@ -450,10 +470,15 @@ func (m *Manager) DeleteGcode(rawPath string) error {
 	if err := m.checkWritable(); err != nil {
 		return err
 	}
+	cmd := "rm " + protocol.EscapePath(clean) + " -e"
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	_, err = m.execCommandLocked("rm "+protocol.EscapePath(clean)+" -e", 1500*time.Millisecond)
-	return err
+	lines, err := m.execCommandLocked(cmd, 1500*time.Millisecond)
+	log.Printf("delete %q -> err=%v lines=%q", clean, err, lines)
+	if err != nil {
+		return err
+	}
+	return checkFirmwareLinesError("delete", lines)
 }
 
 func (m *Manager) PlayJob(rawPath string, ocodes bool) error {
@@ -470,8 +495,12 @@ func (m *Manager) PlayJob(rawPath string, ocodes bool) error {
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	_, err = m.execCommandLocked(cmd, 1500*time.Millisecond)
-	return err
+	lines, err := m.execCommandLocked(cmd, 1500*time.Millisecond)
+	log.Printf("play %q (ocodes=%v) -> err=%v lines=%q", clean, ocodes, err, lines)
+	if err != nil {
+		return err
+	}
+	return checkFirmwareLinesError("play", lines)
 }
 
 // CreateBackupZip downloads version, /sd listing, and key config/firmware files as a read-only ZIP.
