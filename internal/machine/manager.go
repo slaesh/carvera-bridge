@@ -334,7 +334,7 @@ func (m *Manager) ListFiles(dir string) ([]FileEntry, string, error) {
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	lines, err := m.execLoadCommandLocked("ls -e -s "+protocol.EscapePath(cleanDir), 5000*time.Millisecond)
+	lines, err := m.execLoadCommandLocked("ls -e -s "+protocol.EscapePath(cleanDir), 2500*time.Millisecond)
 	if err != nil {
 		return nil, cleanDir, err
 	}

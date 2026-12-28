@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"sync/atomic"
 	"time"
@@ -62,18 +63,23 @@ func (s *Server) Run(ctx context.Context) error {
 
 func (s *Server) handleClient(conn net.Conn) {
 	defer conn.Close()
+	remote := conn.RemoteAddr().String()
 	tr, release, err := s.mgr.AcquireForRelay()
 	if err != nil {
+		log.Printf("relay reject %s: %v", remote, err)
 		return
 	}
 	defer release()
 	s.clients.Add(1)
 	defer s.clients.Add(-1)
+	log.Printf("relay client connected: %s", remote)
 
-	done := make(chan struct{}, 2)
+	var txBytes, rxBytes atomic.Int64
+	done := make(chan string, 2)
 	go func() {
-		_, _ = io.Copy(tr, conn)
-		done <- struct{}{}
+		n, err := io.Copy(tr, conn)
+		txBytes.Add(n)
+		done <- fmt.Sprintf("client->serial ended (err=%v)", err)
 	}()
 	go func() {
 		buf := make([]byte, 4096)
@@ -81,20 +87,23 @@ func (s *Server) handleClient(conn net.Conn) {
 			_ = tr.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
 			n, rerr := tr.Read(buf)
 			if n > 0 {
+				rxBytes.Add(int64(n))
 				if _, werr := conn.Write(buf[:n]); werr != nil {
-					break
+					done <- fmt.Sprintf("serial->client write err=%v", werr)
+					return
 				}
 			}
 			if rerr != nil {
 				if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
 					continue
 				}
-				break
+				done <- fmt.Sprintf("serial->client read err=%v", rerr)
+				return
 			}
 		}
-		done <- struct{}{}
 	}()
-	<-done
+	reason := <-done
+	log.Printf("relay client disconnected: %s (tx=%dB rx=%dB, %s)", remote, txBytes.Load(), rxBytes.Load(), reason)
 }
 
 func (s *Server) beaconLoop(ctx context.Context) {

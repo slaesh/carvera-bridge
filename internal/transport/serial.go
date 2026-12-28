@@ -9,7 +9,7 @@ import (
 
 const (
 	DefaultSerialBaud          = 115200
-	DefaultHighSpeedSerialBaud = 1500000
+	DefaultHighSpeedSerialBaud = 921600
 )
 
 // ParseSerialAddr parses "serial:///dev/ttyCarvera?baud=115200" or "/dev/ttyCarvera".
