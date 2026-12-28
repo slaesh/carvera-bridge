@@ -40,6 +40,13 @@ func main() {
 	beaconName := flag.String("name", envOr("CARVERA_NAME", "Carvera_Bridge"), "Machine name announced on UDP beacon")
 	safeMode := flag.Bool("safe-mode", envOr("CARVERA_SAFE_MODE", "true") != "false", "Block destructive MDI commands")
 	backupDir := flag.String("backup-dir", envOr("CARVERA_BACKUP_DIR", "/tmp/carvera-backups"), "Directory for storing async backup ZIP archives")
+	settingsFile := flag.String("settings-file", envOr("CARVERA_SETTINGS_FILE", ""), "Optional JSON file for persisting runtime bridge settings")
+	pollRunMs := flag.Int("poll-run-ms", 250, "Status poll interval while running/jogging/homing (ms)")
+	pollIdleMs := flag.Int("poll-idle-ms", 1000, "Status poll interval while idle (ms)")
+	pollAlarmMs := flag.Int("poll-alarm-ms", 2000, "Status poll interval while alarm/hold/offline (ms)")
+	connectFlush := flag.Bool("connect-flush", envOr("CARVERA_CONNECT_FLUSH", "true") != "false", "Flush stale bytes with echo on connect")
+	parserStatePoll := flag.Bool("poll-parser-state", envOr("CARVERA_POLL_PARSER_STATE", "true") != "false", "Periodically poll $G modal parser state while idle")
+	logLevel := flag.String("log-level", envOr("CARVERA_LOG_LEVEL", "info"), "Diagnostic log level (error, warn, info, debug)")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -67,6 +74,14 @@ func main() {
 		tr = transport.NewTCPTransport(addr)
 	}
 	mgr := machine.NewManager(tr, *safeMode)
+	defs := machine.DefaultRuntimeSettings()
+	defs.PollRunMs = *pollRunMs
+	defs.PollIdleMs = *pollIdleMs
+	defs.PollAlarmMs = *pollAlarmMs
+	defs.ConnectFlushEnabled = *connectFlush
+	defs.ParserStatePollEnabled = *parserStatePoll
+	defs.LogLevel = *logLevel
+	mgr.SetSettingsStore(machine.NewSettingsStore(defs, *settingsFile))
 	if *serialTargetBaud > 0 {
 		mgr.SetTargetBaud(*serialTargetBaud)
 	}
@@ -76,20 +91,21 @@ func main() {
 		log.Printf("connected to %s (fw=%s)", mgr.TransportAddress(), mgr.Snapshot().FirmwareVersion)
 	}
 
-	// Background poll & reconnect loop
+	// Adaptive background poll & reconnect loop
 	go func() {
-		ticker := time.NewTicker(500 * time.Millisecond)
-		defer ticker.Stop()
+		timer := time.NewTimer(mgr.NextPollInterval())
+		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				if !mgr.Snapshot().Connected {
 					_ = mgr.Connect(ctx)
-					continue
+				} else {
+					_ = mgr.PollStatus()
 				}
-				_ = mgr.PollStatus()
+				timer.Reset(mgr.NextPollInterval())
 			}
 		}
 	}()

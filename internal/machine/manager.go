@@ -57,27 +57,97 @@ type Manager struct {
 	tr         transport.Transport
 	safeMode   bool
 	targetBaud int
+	settings   *SettingsStore
+	logs       *LogRing
 
-	mu           sync.Mutex
-	opMu         sync.Mutex // serializes normal commands/polls/transfers (bypassed by E-Stop!)
-	session      *protocol.Session
-	relaySession *protocol.Session // passive read-only decoder used during relay sessions
-	connected    bool
-	owner     Owner
-	fwVer     string
-	status    *protocol.MachineStatus
-	updatedAt time.Time
-	onStatus  func(Snapshot)
+	mu              sync.Mutex
+	opMu            sync.Mutex // serializes normal commands/polls/transfers (bypassed by E-Stop!)
+	session         *protocol.Session
+	relaySession    *protocol.Session // passive read-only decoder used during relay sessions
+	connected       bool
+	owner           Owner
+	fwVer           string
+	status          *protocol.MachineStatus
+	parserState     *protocol.ParserState
+	idlePollCounter int
+	updatedAt       time.Time
+	onStatus        func(Snapshot)
 }
 
 func NewManager(tr transport.Transport, safeMode bool) *Manager {
+	defs := DefaultRuntimeSettings()
+	logs := NewLogRing(500, defs.LogLevel)
+	st := NewSettingsStore(defs, "")
+	st.OnChange(func(next RuntimeSettings) {
+		logs.SetLevel(next.LogLevel)
+	})
 	return &Manager{
 		tr:           tr,
 		safeMode:     safeMode,
+		settings:     st,
+		logs:         logs,
 		session:      protocol.NewSession(protocol.ProtoMakera),
 		relaySession: protocol.NewSession(protocol.ProtoMakera),
 		owner:        OwnerBridge,
 	}
+}
+
+func (m *Manager) SetSettingsStore(store *SettingsStore) {
+	if store == nil {
+		return
+	}
+	m.mu.Lock()
+	m.settings = store
+	m.logs.SetLevel(store.Get().LogLevel)
+	m.mu.Unlock()
+	store.OnChange(func(next RuntimeSettings) {
+		m.logs.SetLevel(next.LogLevel)
+	})
+}
+
+func (m *Manager) Settings() RuntimeSettings {
+	m.mu.Lock()
+	st := m.settings
+	m.mu.Unlock()
+	return st.Get()
+}
+
+func (m *Manager) UpdateSettings(patch RuntimeSettingsPatch) (RuntimeSettings, error) {
+	m.mu.Lock()
+	st := m.settings
+	m.mu.Unlock()
+	next, err := st.ApplyPatch(patch)
+	if err == nil {
+		m.Logf("info", "settings updated: run=%dms idle=%dms alarm=%dms flush=%v(%d) $G=%v(every %d) log=%s",
+			next.PollRunMs, next.PollIdleMs, next.PollAlarmMs,
+			next.ConnectFlushEnabled, next.ConnectFlushCount,
+			next.ParserStatePollEnabled, next.ParserStatePollEveryN, next.LogLevel)
+	}
+	return next, err
+}
+
+func (m *Manager) Logs(limit int) (string, []string) {
+	return m.logs.Level(), m.logs.Recent(limit)
+}
+
+func (m *Manager) Logf(level, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	m.logs.Add(level, msg)
+	if levelRank(level) >= levelRank(m.logs.Level()) {
+		log.Printf("[%s] %s", level, msg)
+	}
+}
+
+// NextPollInterval returns the adaptive status poll delay for the current machine state.
+func (m *Manager) NextPollInterval() time.Duration {
+	snap := m.Snapshot()
+	state := "Idle"
+	if !snap.Connected {
+		state = "Offline"
+	} else if snap.Status != nil && snap.Status.State != "" {
+		state = snap.Status.State
+	}
+	return m.Settings().PollIntervalForState(state)
 }
 
 // SetTargetBaud configures an optional runtime baud-rate upgrade target for USB serial
@@ -117,7 +187,12 @@ func (m *Manager) Connect(ctx context.Context) error {
 	m.connected = true
 	m.owner = OwnerBridge
 	m.session.ResetParser()
+	cfg := m.settings.Get()
 	m.mu.Unlock()
+
+	if cfg.ConnectFlushEnabled {
+		m.flushOnConnectLocked(cfg.ConnectFlushCount)
+	}
 
 	if lines, err := m.execCommandLocked("version", 1200*time.Millisecond); err == nil && len(lines) > 0 {
 		m.mu.Lock()
@@ -250,7 +325,20 @@ func (m *Manager) checkWritable() error {
 	return nil
 }
 
+// flushOnConnectLocked clears stale error/buffer bytes after connect (inspired by carve-control c028487).
+func (m *Manager) flushOnConnectLocked(count int) {
+	count = clampInt(count, 1, 5)
+	_, _ = m.tr.Write(m.session.EncodeCommand(""))
+	for i := 0; i < count; i++ {
+		_, _ = m.tr.Write(m.session.EncodeCommand("echo"))
+	}
+	_ = m.readMessages(180 * time.Millisecond)
+	m.session.ResetParser()
+	m.Logf("debug", "connect flush completed (%d echo)", count)
+}
+
 // PollStatus sends `?` and updates the cached MachineStatus.
+// When idle, it periodically sends `$G` according to runtime settings to refresh ParserState.
 func (m *Manager) PollStatus() error {
 	if err := m.checkWritable(); err != nil {
 		return err
@@ -267,24 +355,82 @@ func (m *Manager) PollStatus() error {
 		return err
 	}
 	msgs := m.readMessages(500 * time.Millisecond)
-	var updated bool
+	var polledState string
 	for _, msg := range msgs {
 		if msg.Kind == protocol.MessageLine && strings.Contains(msg.Text, "<") && strings.Contains(msg.Text, ">") {
 			if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
 				m.mu.Lock()
+				if m.parserState != nil {
+					ps := *m.parserState
+					st.ParserState = &ps
+				}
 				m.status = &st
 				m.updatedAt = time.Now().UTC()
+				polledState = st.State
 				cb := m.onStatus
 				m.mu.Unlock()
-				updated = true
 				if cb != nil {
 					cb(m.Snapshot())
 				}
 			}
 		}
 	}
-	_ = updated
+
+	// Optional $G modal parser state poll (only while Idle so cutting throughput is never impacted)
+	if polledState == "Idle" {
+		cfg := m.Settings()
+		if cfg.ParserStatePollEnabled {
+			m.mu.Lock()
+			m.idlePollCounter++
+			shouldPollG := m.idlePollCounter >= cfg.ParserStatePollEveryN
+			if shouldPollG {
+				m.idlePollCounter = 0
+			}
+			m.mu.Unlock()
+			if shouldPollG {
+				if lines, err := m.execCommandLocked("$G", 600*time.Millisecond); err == nil {
+					for _, l := range lines {
+						if ps, perr := protocol.ParseParserState(l); perr == nil {
+							m.mu.Lock()
+							m.parserState = &ps
+							if m.status != nil {
+								cp := ps
+								m.status.ParserState = &cp
+							}
+							cb := m.onStatus
+							m.mu.Unlock()
+							if cb != nil {
+								cb(m.Snapshot())
+							}
+							break
+						}
+					}
+				}
+			}
+		}
+	}
 	return nil
+}
+
+// SetOverride sends a typed feed/spindle/laser override percentage command to the Carvera.
+func (m *Manager) SetOverride(target string, percent int) error {
+	percent = clampInt(percent, 10, 200)
+	var cmd string
+	switch target {
+	case "feed":
+		cmd = fmt.Sprintf("M220 S%d", percent)
+	case "spindle":
+		cmd = fmt.Sprintf("M223 S%d", percent)
+	case "laser":
+		cmd = fmt.Sprintf("M325 S%d", percent)
+	default:
+		return fmt.Errorf("unsupported override target %q", target)
+	}
+	lines, err := m.SendMDI(cmd)
+	if err != nil {
+		return err
+	}
+	return checkFirmwareLinesError("override "+target, lines)
 }
 
 // Abort immediately writes realtime 0x18 bypassing normal polling locks.
@@ -413,12 +559,19 @@ func (m *Manager) UploadGcode(name string, data []byte, skipIfSame bool) (string
 }
 
 func (m *Manager) DownloadFile(rawPath string) ([]byte, error) {
+	data, _, err := m.DownloadFileIfModified(rawPath, "")
+	return data, err
+}
+
+// DownloadFileIfModified downloads a file from /sd/ and aborts immediately after PTYPE_FILE_MD5
+// if ifMatchMD5 matches the firmware-reported hash (returning xmodem.ErrNotModified).
+func (m *Manager) DownloadFileIfModified(rawPath, ifMatchMD5 string) ([]byte, string, error) {
 	clean, err := ValidateDownloadPath(rawPath)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err := m.checkWritable(); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -435,13 +588,14 @@ func (m *Manager) DownloadFile(rawPath string) ([]byte, error) {
 	}()
 
 	if _, err := m.tr.Write(m.session.EncodeFileCommand("download " + protocol.EscapePath(clean))); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var buf bytes.Buffer
-	if _, _, err := xmodem.RecvFramed(m.tr, &buf, nil); err != nil {
-		return nil, err
+	_, md5Hex, err := xmodem.RecvFramedIfModified(m.tr, &buf, ifMatchMD5, nil)
+	if err != nil {
+		return nil, md5Hex, err
 	}
-	return buf.Bytes(), nil
+	return buf.Bytes(), md5Hex, nil
 }
 
 func checkFirmwareLinesError(action string, lines []string) error {

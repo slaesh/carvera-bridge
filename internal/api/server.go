@@ -8,11 +8,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/slaesh/carvera-bridge/internal/api/generated"
 	"github.com/slaesh/carvera-bridge/internal/machine"
+	"github.com/slaesh/carvera-bridge/internal/xmodem"
 )
 
 const BridgeVersion = "0.1.0"
@@ -99,6 +101,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/job/pause", s.withAuth(s.handlePause))
 	s.mux.HandleFunc("POST /api/v1/job/resume", s.withAuth(s.handleResume))
 	s.mux.HandleFunc("POST /api/v1/job/abort", s.withAuth(s.handleAbort))
+	s.mux.HandleFunc("POST /api/v1/control/override", s.withAuth(s.handleOverride))
+	s.mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
+	s.mux.HandleFunc("PATCH /api/v1/settings", s.withAuth(s.handleUpdateSettings))
+	s.mux.HandleFunc("GET /api/v1/logs", s.handleGetLogs)
 	s.mux.HandleFunc("POST /api/v1/mdi", s.withAuth(s.handleMDI))
 	s.mux.HandleFunc("GET /api/v1/events", s.handleSSE)
 }
@@ -226,10 +232,21 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	rawPath := r.URL.Query().Get("path")
-	data, err := s.mgr.DownloadFile(rawPath)
+	ifMatchMD5 := strings.TrimSpace(r.URL.Query().Get("ifMatchMd5"))
+	data, md5Hex, err := s.mgr.DownloadFileIfModified(rawPath, ifMatchMD5)
 	if err != nil {
+		if errors.Is(err, xmodem.ErrNotModified) {
+			if md5Hex != "" {
+				w.Header().Set("ETag", `"`+md5Hex+`"`)
+			}
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		writeDomainError(w, err)
 		return
+	}
+	if md5Hex != "" {
+		w.Header().Set("ETag", `"`+md5Hex+`"`)
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
@@ -381,6 +398,64 @@ func (s *Server) handleAbort(w http.ResponseWriter, _ *http.Request) {
 	}
 	msg := "abort sent (0x18)"
 	writeJSON(w, http.StatusOK, generated.OkResponse{Ok: true, Message: &msg})
+}
+
+func (s *Server) handleOverride(w http.ResponseWriter, r *http.Request) {
+	var req generated.OverrideRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	if err := s.mgr.SetOverride(string(req.Target), req.Percent); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, generated.OkResponse{Ok: true})
+}
+
+func toSettingsDTO(st machine.RuntimeSettings) generated.BridgeRuntimeSettings {
+	return generated.BridgeRuntimeSettings{
+		PollRunMs:              st.PollRunMs,
+		PollIdleMs:             st.PollIdleMs,
+		PollAlarmMs:            st.PollAlarmMs,
+		ConnectFlushEnabled:    st.ConnectFlushEnabled,
+		ConnectFlushCount:      st.ConnectFlushCount,
+		ParserStatePollEnabled: st.ParserStatePollEnabled,
+		ParserStatePollEveryN:  st.ParserStatePollEveryN,
+		LogLevel:               generated.BridgeLogLevel(st.LogLevel),
+	}
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, toSettingsDTO(s.mgr.Settings()))
+}
+
+func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	var patch machine.RuntimeSettingsPatch
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	next, err := s.mgr.UpdateSettings(patch)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, toSettingsDTO(next))
+}
+
+func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	level, lines := s.mgr.Logs(limit)
+	writeJSON(w, http.StatusOK, generated.LogListResponse{
+		Level: generated.BridgeLogLevel(level),
+		Lines: lines,
+	})
 }
 
 func (s *Server) handleMDI(w http.ResponseWriter, r *http.Request) {

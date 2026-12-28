@@ -164,6 +164,12 @@ paths:
           required: true
           schema:
             type: string
+        - name: ifMatchMd5
+          in: query
+          required: false
+          description: Optional 32-char lowercase hex MD5 of caller's cached copy. If firmware reports the same MD5, transfer aborts immediately and returns 304.
+          schema:
+            type: string
       responses:
         "200":
           description: Raw file contents
@@ -172,6 +178,8 @@ paths:
               schema:
                 type: string
                 format: binary
+        "304":
+          description: Cached copy matches remote MD5 (transfer aborted early)
         "400":
           $ref: "#/components/responses/ErrorResponse"
         "401":
@@ -365,6 +373,91 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/OkResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+
+  /api/v1/settings:
+    get:
+      operationId: getSettings
+      tags: [system]
+      summary: Get configurable runtime bridge settings (polling, connect flush, parser state, log level)
+      responses:
+        "200":
+          description: Current runtime settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BridgeRuntimeSettings"
+    patch:
+      operationId: updateSettings
+      tags: [system]
+      summary: Update configurable runtime bridge settings
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BridgeRuntimeSettingsPatch"
+      responses:
+        "200":
+          description: Updated runtime settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BridgeRuntimeSettings"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+
+  /api/v1/logs:
+    get:
+      operationId: getLogs
+      tags: [system]
+      summary: Get recent bridge diagnostic log lines
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: Recent log entries
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LogListResponse"
+
+  /api/v1/control/override:
+    post:
+      operationId: setOverride
+      tags: [control]
+      summary: Set live feed, spindle, or laser override percentage
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/OverrideRequest"
+      responses:
+        "200":
+          description: Override applied
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
         "401":
           $ref: "#/components/responses/UnauthorizedResponse"
         "409":
@@ -612,6 +705,127 @@ components:
           type: number
           format: double
 
+    ParserState:
+      type: object
+      required: [raw]
+      properties:
+        wcs:
+          type: string
+        distanceMode:
+          type: string
+        units:
+          type: string
+        plane:
+          type: string
+        raw:
+          type: string
+
+    BridgeLogLevel:
+      type: string
+      enum: [error, warn, info, debug]
+
+    BridgeRuntimeSettings:
+      type: object
+      required:
+        - pollRunMs
+        - pollIdleMs
+        - pollAlarmMs
+        - connectFlushEnabled
+        - connectFlushCount
+        - parserStatePollEnabled
+        - parserStatePollEveryN
+        - logLevel
+      properties:
+        pollRunMs:
+          type: integer
+          minimum: 50
+          maximum: 5000
+          default: 250
+        pollIdleMs:
+          type: integer
+          minimum: 100
+          maximum: 10000
+          default: 1000
+        pollAlarmMs:
+          type: integer
+          minimum: 200
+          maximum: 15000
+          default: 2000
+        connectFlushEnabled:
+          type: boolean
+          default: true
+        connectFlushCount:
+          type: integer
+          minimum: 1
+          maximum: 5
+          default: 2
+        parserStatePollEnabled:
+          type: boolean
+          default: true
+        parserStatePollEveryN:
+          type: integer
+          minimum: 1
+          maximum: 60
+          default: 5
+        logLevel:
+          $ref: "#/components/schemas/BridgeLogLevel"
+
+    BridgeRuntimeSettingsPatch:
+      type: object
+      properties:
+        pollRunMs:
+          type: integer
+          minimum: 50
+          maximum: 5000
+        pollIdleMs:
+          type: integer
+          minimum: 100
+          maximum: 10000
+        pollAlarmMs:
+          type: integer
+          minimum: 200
+          maximum: 15000
+        connectFlushEnabled:
+          type: boolean
+        connectFlushCount:
+          type: integer
+          minimum: 1
+          maximum: 5
+        parserStatePollEnabled:
+          type: boolean
+        parserStatePollEveryN:
+          type: integer
+          minimum: 1
+          maximum: 60
+        logLevel:
+          $ref: "#/components/schemas/BridgeLogLevel"
+
+    OverrideTarget:
+      type: string
+      enum: [feed, spindle, laser]
+
+    OverrideRequest:
+      type: object
+      required: [target, percent]
+      properties:
+        target:
+          $ref: "#/components/schemas/OverrideTarget"
+        percent:
+          type: integer
+          minimum: 10
+          maximum: 200
+
+    LogListResponse:
+      type: object
+      required: [level, lines]
+      properties:
+        level:
+          $ref: "#/components/schemas/BridgeLogLevel"
+        lines:
+          type: array
+          items:
+            type: string
+
     MachineStatus:
       type: object
       required: [state, mpos, wpos, rotationAngle, activeCoordSystem]
@@ -649,6 +863,8 @@ components:
           type: integer
         cutterComp:
           $ref: "#/components/schemas/CutterCompStatus"
+        parserState:
+          $ref: "#/components/schemas/ParserState"
 
     StatusEvent:
       type: object

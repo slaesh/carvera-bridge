@@ -19,6 +19,21 @@ const (
 	Running   BackupJobStatus = "running"
 )
 
+// Defines values for BridgeLogLevel.
+const (
+	Debug BridgeLogLevel = "debug"
+	Error BridgeLogLevel = "error"
+	Info  BridgeLogLevel = "info"
+	Warn  BridgeLogLevel = "warn"
+)
+
+// Defines values for OverrideTarget.
+const (
+	Feed    OverrideTarget = "feed"
+	Laser   OverrideTarget = "laser"
+	Spindle OverrideTarget = "spindle"
+)
+
 // Defines values for SessionOwner.
 const (
 	Bridge   SessionOwner = "bridge"
@@ -58,6 +73,33 @@ type BackupJobStatus string
 // BackupListResponse defines model for BackupListResponse.
 type BackupListResponse struct {
 	Jobs []BackupJob `json:"jobs"`
+}
+
+// BridgeLogLevel defines model for BridgeLogLevel.
+type BridgeLogLevel string
+
+// BridgeRuntimeSettings defines model for BridgeRuntimeSettings.
+type BridgeRuntimeSettings struct {
+	ConnectFlushCount      int            `json:"connectFlushCount"`
+	ConnectFlushEnabled    bool           `json:"connectFlushEnabled"`
+	LogLevel               BridgeLogLevel `json:"logLevel"`
+	ParserStatePollEnabled bool           `json:"parserStatePollEnabled"`
+	ParserStatePollEveryN  int            `json:"parserStatePollEveryN"`
+	PollAlarmMs            int            `json:"pollAlarmMs"`
+	PollIdleMs             int            `json:"pollIdleMs"`
+	PollRunMs              int            `json:"pollRunMs"`
+}
+
+// BridgeRuntimeSettingsPatch defines model for BridgeRuntimeSettingsPatch.
+type BridgeRuntimeSettingsPatch struct {
+	ConnectFlushCount      *int            `json:"connectFlushCount,omitempty"`
+	ConnectFlushEnabled    *bool           `json:"connectFlushEnabled,omitempty"`
+	LogLevel               *BridgeLogLevel `json:"logLevel,omitempty"`
+	ParserStatePollEnabled *bool           `json:"parserStatePollEnabled,omitempty"`
+	ParserStatePollEveryN  *int            `json:"parserStatePollEveryN,omitempty"`
+	PollAlarmMs            *int            `json:"pollAlarmMs,omitempty"`
+	PollIdleMs             *int            `json:"pollIdleMs,omitempty"`
+	PollRunMs              *int            `json:"pollRunMs,omitempty"`
 }
 
 // CutterCompStatus defines model for CutterCompStatus.
@@ -134,6 +176,12 @@ type LaserStatus struct {
 	Testing int     `json:"testing"`
 }
 
+// LogListResponse defines model for LogListResponse.
+type LogListResponse struct {
+	Level BridgeLogLevel `json:"level"`
+	Lines []string       `json:"lines"`
+}
+
 // MachineStatus defines model for MachineStatus.
 type MachineStatus struct {
 	ActiveCoordSystem int               `json:"activeCoordSystem"`
@@ -145,6 +193,7 @@ type MachineStatus struct {
 	Laser             *LaserStatus      `json:"laser,omitempty"`
 	MaxDelta          *float64          `json:"maxDelta,omitempty"`
 	Mpos              Vec4              `json:"mpos"`
+	ParserState       *ParserState      `json:"parserState,omitempty"`
 	ProbeVoltage      *float64          `json:"probeVoltage,omitempty"`
 	RotationAngle     float64           `json:"rotationAngle"`
 	Spindle           *SpindleStatus    `json:"spindle,omitempty"`
@@ -168,6 +217,24 @@ type MdiResponse struct {
 type OkResponse struct {
 	Message *string `json:"message,omitempty"`
 	Ok      bool    `json:"ok"`
+}
+
+// OverrideRequest defines model for OverrideRequest.
+type OverrideRequest struct {
+	Percent int            `json:"percent"`
+	Target  OverrideTarget `json:"target"`
+}
+
+// OverrideTarget defines model for OverrideTarget.
+type OverrideTarget string
+
+// ParserState defines model for ParserState.
+type ParserState struct {
+	DistanceMode *string `json:"distanceMode,omitempty"`
+	Plane        *string `json:"plane,omitempty"`
+	Raw          string  `json:"raw"`
+	Units        *string `json:"units,omitempty"`
+	Wcs          *string `json:"wcs,omitempty"`
 }
 
 // PlayJobRequest defines model for PlayJobRequest.
@@ -264,6 +331,9 @@ type ListFilesParams struct {
 // DownloadFileParams defines parameters for DownloadFile.
 type DownloadFileParams struct {
 	Path string `form:"path" json:"path"`
+
+	// IfMatchMd5 Optional 32-char lowercase hex MD5 of caller's cached copy. If firmware reports the same MD5, transfer aborts immediately and returns 304.
+	IfMatchMd5 *string `form:"ifMatchMd5,omitempty" json:"ifMatchMd5,omitempty"`
 }
 
 // UploadFileParams defines parameters for UploadFile.
@@ -272,8 +342,19 @@ type UploadFileParams struct {
 	SkipIfSame *bool  `form:"skipIfSame,omitempty" json:"skipIfSame,omitempty"`
 }
 
+// GetLogsParams defines parameters for GetLogs.
+type GetLogsParams struct {
+	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
+}
+
+// SetOverrideJSONRequestBody defines body for SetOverride for application/json ContentType.
+type SetOverrideJSONRequestBody = OverrideRequest
+
 // PlayJobJSONRequestBody defines body for PlayJob for application/json ContentType.
 type PlayJobJSONRequestBody = PlayJobRequest
 
 // SendMdiJSONRequestBody defines body for SendMdi for application/json ContentType.
 type SendMdiJSONRequestBody = MdiRequest
+
+// UpdateSettingsJSONRequestBody defines body for UpdateSettings for application/json ContentType.
+type UpdateSettingsJSONRequestBody = BridgeRuntimeSettingsPatch

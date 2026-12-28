@@ -74,6 +74,7 @@ type MachineStatus struct {
 	MaxDelta          *float64          `json:"maxDelta,omitempty"`
 	HaltReason        *int              `json:"haltReason,omitempty"`
 	CutterComp        *CutterCompStatus `json:"cutterComp,omitempty"`
+	ParserState       *ParserState      `json:"parserState,omitempty"`
 }
 
 // ParseStatusLine parses `<Idle|MPos:...|WPos:...|F:...|S:...|T:...|L:...|P:...|CC:...>`

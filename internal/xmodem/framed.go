@@ -20,9 +20,10 @@ const (
 )
 
 var (
-	ErrCanceled   = errors.New("xmodem transfer canceled")
-	ErrTimeout    = errors.New("xmodem timeout")
-	ErrMD5Invalid = errors.New("xmodem md5 mismatch")
+	ErrCanceled    = errors.New("xmodem transfer canceled")
+	ErrTimeout     = errors.New("xmodem timeout")
+	ErrMD5Invalid  = errors.New("xmodem md5 mismatch")
+	ErrNotModified = errors.New("remote file matches cached md5")
 )
 
 type IO interface {
@@ -203,13 +204,19 @@ func SendFramed(rw IO, data []byte, onProgress func(sent, total int)) (string, e
 	}
 }
 
-// RecvFramed receives a file using Makera's framed file download protocol
+// RecvFramed receives a file using Makera's framed file download protocol.
+func RecvFramed(rw IO, dst io.Writer, onProgress func(received int)) (int, string, error) {
+	return RecvFramedIfModified(rw, dst, "", onProgress)
+}
+
+// RecvFramedIfModified receives a file using Makera's framed file download protocol
 // (verified against Carvera_Community_Firmware Player.cpp):
 //  1. Host -> PTYPE_FILE_MD5 (empty)  -> FW replies 32+ byte MD5
+//     If ifMatchMD5 is non-empty and matches, host immediately sends PTYPE_FILE_CAN and returns ErrNotModified.
 //  2. Host -> PTYPE_FILE_VIEW (empty) -> FW replies totalPackets(u32 BE) | packetSize(u16 BE)
 //  3. Loop seq=1..totalPackets: Host -> PTYPE_FILE_DATA(seq u32 BE) -> FW replies (seq u32 BE | data)
 //  4. Host -> PTYPE_FILE_END (empty)  -> FW replies PTYPE_FILE_END.
-func RecvFramed(rw IO, dst io.Writer, onProgress func(received int)) (int, string, error) {
+func RecvFramedIfModified(rw IO, dst io.Writer, ifMatchMD5 string, onProgress func(received int)) (int, string, error) {
 	fr := newFrameReader(rw)
 
 	// Step 1: Request MD5 (may take a moment if firmware computes it on-the-fly)
@@ -234,6 +241,10 @@ func RecvFramed(rw IO, dst io.Writer, onProgress func(received int)) (int, strin
 		if len(raw) >= 32 {
 			expectedMD5 = strings.ToLower(raw[:32])
 		}
+	}
+	if ifMatchMD5 != "" && expectedMD5 != "" && strings.EqualFold(expectedMD5, strings.TrimSpace(ifMatchMD5)) {
+		_, _ = rw.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
+		return 0, expectedMD5, ErrNotModified
 	}
 
 	// Step 2: Request totalPackets & packetSize (skip any extra PTYPE_FILE_MD5 frames)
