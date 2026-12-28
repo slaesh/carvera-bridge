@@ -3,7 +3,6 @@ package relay
 import (
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"sync/atomic"
@@ -76,10 +75,40 @@ func (s *Server) handleClient(conn net.Conn) {
 
 	var txBytes, rxBytes atomic.Int64
 	done := make(chan string, 2)
+	stopStats := make(chan struct{})
 	go func() {
-		n, err := io.Copy(tr, conn)
-		txBytes.Add(n)
-		done <- fmt.Sprintf("client->serial ended (err=%v)", err)
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		var lastTx, lastRx int64
+		for {
+			select {
+			case <-stopStats:
+				return
+			case <-ticker.C:
+				tx := txBytes.Load()
+				rx := rxBytes.Load()
+				log.Printf("relay stats %s: +tx=%dB +rx=%dB (total tx=%dB rx=%dB)", remote, tx-lastTx, rx-lastRx, tx, rx)
+				lastTx, lastRx = tx, rx
+			}
+		}
+	}()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := conn.Read(buf)
+			if n > 0 {
+				wn, werr := tr.Write(buf[:n])
+				txBytes.Add(int64(wn))
+				if werr != nil {
+					done <- fmt.Sprintf("client->serial write err=%v", werr)
+					return
+				}
+			}
+			if rerr != nil {
+				done <- fmt.Sprintf("client->serial read err=%v", rerr)
+				return
+			}
+		}
 	}()
 	go func() {
 		buf := make([]byte, 4096)
@@ -103,6 +132,7 @@ func (s *Server) handleClient(conn net.Conn) {
 		}
 	}()
 	reason := <-done
+	close(stopStats)
 	log.Printf("relay client disconnected: %s (tx=%dB rx=%dB, %s)", remote, txBytes.Load(), rxBytes.Load(), reason)
 }
 
