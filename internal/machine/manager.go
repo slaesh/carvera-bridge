@@ -52,6 +52,12 @@ type Snapshot struct {
 	UpdatedAt       time.Time
 }
 
+const (
+	// Close and reopen the transport after this many missed polls when status is stale.
+	maxConsecutivePollMisses = 5
+	staleStatusThreshold     = 15 * time.Second
+)
+
 // Manager coordinates exclusive access to one Carvera transport across REST, polling, and relay.
 type Manager struct {
 	tr         transport.Transport
@@ -60,18 +66,19 @@ type Manager struct {
 	settings   *SettingsStore
 	logs       *LogRing
 
-	mu              sync.Mutex
-	opMu            sync.Mutex // serializes normal commands/polls/transfers (bypassed by E-Stop!)
-	session         *protocol.Session
-	relaySession    *protocol.Session // passive read-only decoder used during relay sessions
-	connected       bool
-	owner           Owner
-	fwVer           string
-	status          *protocol.MachineStatus
-	parserState     *protocol.ParserState
-	idlePollCounter int
-	updatedAt       time.Time
-	onStatus        func(Snapshot)
+	mu                    sync.Mutex
+	opMu                  sync.Mutex // serializes normal commands/polls/transfers (bypassed by E-Stop!)
+	session               *protocol.Session
+	relaySession          *protocol.Session // passive read-only decoder used during relay sessions
+	connected             bool
+	owner                 Owner
+	fwVer                 string
+	status                *protocol.MachineStatus
+	parserState           *protocol.ParserState
+	idlePollCounter       int
+	consecutivePollMisses int
+	updatedAt             time.Time
+	onStatus              func(Snapshot)
 }
 
 func NewManager(tr transport.Transport, safeMode bool) *Manager {
@@ -186,6 +193,7 @@ func (m *Manager) Connect(ctx context.Context) error {
 	m.mu.Lock()
 	m.connected = true
 	m.owner = OwnerBridge
+	m.consecutivePollMisses = 0
 	m.session.ResetParser()
 	cfg := m.settings.Get()
 	m.mu.Unlock()
@@ -351,14 +359,23 @@ func (m *Manager) PollStatus() error {
 	if _, err := m.tr.Write(m.session.EncodeRealtime('?')); err != nil {
 		m.mu.Lock()
 		m.connected = false
+		m.consecutivePollMisses = 0
+		cb := m.onStatus
 		m.mu.Unlock()
+		_ = m.tr.Close()
+		m.Logf("warn", "status poll write failed (%v); closing transport for auto-reconnect", err)
+		if cb != nil {
+			cb(m.Snapshot())
+		}
 		return err
 	}
 	msgs := m.readMessages(500 * time.Millisecond)
 	var polledState string
+	sawStatus := false
 	for _, msg := range msgs {
 		if msg.Kind == protocol.MessageLine && strings.Contains(msg.Text, "<") && strings.Contains(msg.Text, ">") {
 			if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
+				sawStatus = true
 				m.mu.Lock()
 				if m.parserState != nil {
 					ps := *m.parserState
@@ -366,6 +383,7 @@ func (m *Manager) PollStatus() error {
 				}
 				m.status = &st
 				m.updatedAt = time.Now().UTC()
+				m.consecutivePollMisses = 0
 				polledState = st.State
 				cb := m.onStatus
 				m.mu.Unlock()
@@ -373,6 +391,33 @@ func (m *Manager) PollStatus() error {
 					cb(m.Snapshot())
 				}
 			}
+		}
+	}
+
+	if !sawStatus {
+		m.mu.Lock()
+		m.consecutivePollMisses++
+		misses := m.consecutivePollMisses
+		lastUpd := m.updatedAt
+		isOwnerBridge := m.owner == OwnerBridge
+		m.mu.Unlock()
+		stale := lastUpd.IsZero() || time.Since(lastUpd) >= staleStatusThreshold
+		if isOwnerBridge && misses >= maxConsecutivePollMisses && stale {
+			m.mu.Lock()
+			m.connected = false
+			m.consecutivePollMisses = 0
+			cb := m.onStatus
+			m.mu.Unlock()
+			_ = m.tr.Close()
+			if lastUpd.IsZero() {
+				m.Logf("warn", "status poll timed out %dx (no status received yet); closing transport for auto-reconnect", misses)
+			} else {
+				m.Logf("warn", "status poll timed out %dx (last status %s ago); closing transport for auto-reconnect", misses, time.Since(lastUpd).Round(time.Second))
+			}
+			if cb != nil {
+				cb(m.Snapshot())
+			}
+			return ErrNotConn
 		}
 	}
 
