@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/slaesh/carvera-bridge/internal/api"
 	"github.com/slaesh/carvera-bridge/internal/machine"
@@ -129,18 +130,18 @@ func TestEndToEndWorkflowAndSafety(t *testing.T) {
 	}
 	_ = res.Body.Close()
 
-	// 6. Backup ZIP contains config.txt & SHA256SUMS
-	req, _ = http.NewRequest(http.MethodPost, hs.URL+"/api/v1/backup", nil)
+	// 6a. Synchronous Backup ZIP (?async=false) contains config.txt & SHA256SUMS
+	req, _ = http.NewRequest(http.MethodPost, hs.URL+"/api/v1/backup?async=false", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	res, _ = http.DefaultClient.Do(req)
-	if res.StatusCode != 200 {
-		t.Fatalf("backup status=%d", res.StatusCode)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("sync backup status=%d", res.StatusCode)
 	}
 	zipBytes, _ := io.ReadAll(res.Body)
 	_ = res.Body.Close()
 	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
 	if err != nil {
-		t.Fatalf("invalid backup zip: %v", err)
+		t.Fatalf("invalid sync backup zip: %v", err)
 	}
 	found := map[string]bool{}
 	for _, f := range zr.File {
@@ -148,8 +149,94 @@ func TestEndToEndWorkflowAndSafety(t *testing.T) {
 	}
 	for _, reqName := range []string{"version.txt", "sd_listing.txt", "config.txt", "SHA256SUMS"} {
 		if !found[reqName] {
-			t.Fatalf("backup zip missing %s (got %+v)", reqName, found)
+			t.Fatalf("sync backup zip missing %s (got %+v)", reqName, found)
 		}
+	}
+
+	// 6b. Default Asynchronous Backup (202 -> poll -> completed -> download ZIP)
+	req, _ = http.NewRequest(http.MethodPost, hs.URL+"/api/v1/backup", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, _ = http.DefaultClient.Do(req)
+	if res.StatusCode != http.StatusAccepted {
+		t.Fatalf("async backup expected 202, got %d", res.StatusCode)
+	}
+	var job map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&job)
+	_ = res.Body.Close()
+	jobID, _ := job["id"].(string)
+	if jobID == "" {
+		t.Fatalf("async backup missing id: %+v", job)
+	}
+
+	// Poll until completed
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		req, _ = http.NewRequest(http.MethodGet, hs.URL+"/api/v1/backups/"+jobID, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		res, _ = http.DefaultClient.Do(req)
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("get backup status=%d", res.StatusCode)
+		}
+		job = map[string]any{}
+		_ = json.NewDecoder(res.Body).Decode(&job)
+		_ = res.Body.Close()
+		if job["status"] == "completed" {
+			break
+		}
+		if job["status"] == "failed" {
+			t.Fatalf("async backup failed: %+v", job)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if job["status"] != "completed" {
+		t.Fatalf("async backup did not complete in time: %+v", job)
+	}
+
+	// Download ZIP
+	req, _ = http.NewRequest(http.MethodGet, hs.URL+"/api/v1/backups/"+jobID+"/download", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, _ = http.DefaultClient.Do(req)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("download backup status=%d", res.StatusCode)
+	}
+	asyncZip, _ := io.ReadAll(res.Body)
+	_ = res.Body.Close()
+	azr, err := zip.NewReader(bytes.NewReader(asyncZip), int64(len(asyncZip)))
+	if err != nil {
+		t.Fatalf("invalid async backup zip: %v", err)
+	}
+	asyncFound := map[string]bool{}
+	for _, f := range azr.File {
+		asyncFound[f.Name] = true
+	}
+	for _, reqName := range []string{"version.txt", "sd_listing.txt", "config.txt", "SHA256SUMS"} {
+		if !asyncFound[reqName] {
+			t.Fatalf("async backup zip missing %s (got %+v)", reqName, asyncFound)
+		}
+	}
+
+	// Unknown job ID returns 404
+	req, _ = http.NewRequest(http.MethodGet, hs.URL+"/api/v1/backups/does-not-exist", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, _ = http.DefaultClient.Do(req)
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown backup, got %d", res.StatusCode)
+	}
+	_ = res.Body.Close()
+
+	// List backups contains the job
+	req, _ = http.NewRequest(http.MethodGet, hs.URL+"/api/v1/backups", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	res, _ = http.DefaultClient.Do(req)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("list backups status=%d", res.StatusCode)
+	}
+	var listResp map[string]any
+	_ = json.NewDecoder(res.Body).Decode(&listResp)
+	_ = res.Body.Close()
+	jobsList, _ := listResp["jobs"].([]any)
+	if len(jobsList) < 1 {
+		t.Fatalf("expected at least 1 backup job in list, got %+v", listResp)
 	}
 
 	// 7. Relay ownership returns 409 Conflict on REST writes

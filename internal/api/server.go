@@ -23,12 +23,14 @@ type Config struct {
 	RelayEnabled bool
 	RelayClients func() int
 	AllowOrigin  string
+	BackupDir    string
 }
 
 type Server struct {
-	mgr *machine.Manager
-	cfg Config
-	mux *http.ServeMux
+	mgr     *machine.Manager
+	cfg     Config
+	backups *machine.BackupStore
+	mux     *http.ServeMux
 }
 
 func NewServer(mgr *machine.Manager, cfg Config) *Server {
@@ -38,7 +40,15 @@ func NewServer(mgr *machine.Manager, cfg Config) *Server {
 	if cfg.AllowOrigin == "" {
 		cfg.AllowOrigin = "*"
 	}
-	s := &Server{mgr: mgr, cfg: cfg, mux: http.NewServeMux()}
+	if cfg.BackupDir == "" {
+		cfg.BackupDir = "/tmp/carvera-backups"
+	}
+	s := &Server{
+		mgr:     mgr,
+		cfg:     cfg,
+		backups: machine.NewBackupStore(cfg.BackupDir),
+		mux:     http.NewServeMux(),
+	}
 	s.routes()
 	return s
 }
@@ -82,6 +92,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/v1/files/upload", s.withAuth(s.handleUpload))
 	s.mux.HandleFunc("GET /api/v1/files/download", s.withAuth(s.handleDownload))
 	s.mux.HandleFunc("POST /api/v1/backup", s.withAuth(s.handleBackup))
+	s.mux.HandleFunc("GET /api/v1/backups", s.withAuth(s.handleListBackups))
+	s.mux.HandleFunc("GET /api/v1/backups/{id}", s.withAuth(s.handleGetBackup))
+	s.mux.HandleFunc("GET /api/v1/backups/{id}/download", s.withAuth(s.handleDownloadBackup))
 	s.mux.HandleFunc("POST /api/v1/job/play", s.withAuth(s.handlePlay))
 	s.mux.HandleFunc("POST /api/v1/job/pause", s.withAuth(s.handlePause))
 	s.mux.HandleFunc("POST /api/v1/job/resume", s.withAuth(s.handleResume))
@@ -232,13 +245,99 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, generated.OkResponse{Ok: true})
 }
 
-func (s *Server) handleBackup(w http.ResponseWriter, _ *http.Request) {
-	zipData, err := s.mgr.CreateBackupZip()
+func toBackupJobDTO(r machine.BackupJobRecord) generated.BackupJob {
+	job := generated.BackupJob{
+		Id:         r.ID,
+		Status:     generated.BackupJobStatus(r.Status),
+		StartedAt:  r.StartedAt,
+		FinishedAt: r.FinishedAt,
+		FilesDone:  r.FilesDone,
+		FilesTotal: r.FilesTotal,
+	}
+	if r.CurrentFile != "" {
+		v := r.CurrentFile
+		job.CurrentFile = &v
+	}
+	if r.Filename != "" {
+		v := r.Filename
+		job.Filename = &v
+	}
+	if r.SizeBytes > 0 {
+		v := r.SizeBytes
+		job.SizeBytes = &v
+	}
+	if r.SHA256 != "" {
+		v := r.SHA256
+		job.Sha256 = &v
+	}
+	if r.Error != "" {
+		v := r.Error
+		job.Error = &v
+	}
+	return job
+}
+
+func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
+	// Default is asynchronous (202 Accepted). Pass ?async=false for legacy synchronous ZIP streaming.
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("async")), "false") {
+		zipData, err := s.mgr.CreateBackupZip()
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		name := fmt.Sprintf("carvera-backup-%s.zip", time.Now().Format("2006-01-02_150405"))
+		w.Header().Set("Content-Type", "application/zip")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(zipData)
+		return
+	}
+
+	rec, err := s.backups.Start(s.mgr)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	name := fmt.Sprintf("carvera-backup-%s.zip", time.Now().Format("2006-01-02_150405"))
+	writeJSON(w, http.StatusAccepted, toBackupJobDTO(rec))
+}
+
+func (s *Server) handleListBackups(w http.ResponseWriter, _ *http.Request) {
+	recs := s.backups.List()
+	jobs := make([]generated.BackupJob, 0, len(recs))
+	for _, r := range recs {
+		jobs = append(jobs, toBackupJobDTO(r))
+	}
+	writeJSON(w, http.StatusOK, generated.BackupListResponse{Jobs: jobs})
+}
+
+func (s *Server) handleGetBackup(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, ok := s.backups.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "backup job not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, toBackupJobDTO(rec))
+}
+
+func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	meta, zipData, err := s.backups.ReadZIP(id)
+	if err != nil {
+		switch {
+		case errors.Is(err, machine.ErrBackupNotFound):
+			writeError(w, http.StatusNotFound, "not_found", err.Error())
+		case errors.Is(err, machine.ErrBackupIncomplete):
+			writeError(w, http.StatusConflict, "conflict", err.Error())
+		default:
+			writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		}
+		return
+	}
+	name := meta.Filename
+	if name == "" {
+		name = id + ".zip"
+	}
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
 	w.WriteHeader(http.StatusOK)

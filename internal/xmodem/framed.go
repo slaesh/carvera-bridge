@@ -216,8 +216,9 @@ func RecvFramed(rw IO, dst io.Writer, onProgress func(received int)) (int, strin
 	if _, err := rw.Write(protocol.BuildFrame(protocol.PTypeFileMD5, nil)); err != nil {
 		return 0, "", err
 	}
-	md5Frame, err := fr.next(15 * time.Second)
+	md5Frame, err := fr.next(25 * time.Second)
 	if err != nil {
+		_, _ = rw.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
 		return 0, "", fmt.Errorf("await PTYPE_FILE_MD5: %w", err)
 	}
 	if md5Frame.Type == protocol.PTypeFileCan {

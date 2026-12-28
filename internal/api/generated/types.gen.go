@@ -11,6 +11,14 @@ const (
 	BearerAuthScopes = "bearerAuth.Scopes"
 )
 
+// Defines values for BackupJobStatus.
+const (
+	Completed BackupJobStatus = "completed"
+	Failed    BackupJobStatus = "failed"
+	Pending   BackupJobStatus = "pending"
+	Running   BackupJobStatus = "running"
+)
+
 // Defines values for SessionOwner.
 const (
 	Bridge   SessionOwner = "bridge"
@@ -28,6 +36,29 @@ const (
 	Makera   WireProtocol = "makera"
 	Smoothie WireProtocol = "smoothie"
 )
+
+// BackupJob defines model for BackupJob.
+type BackupJob struct {
+	CurrentFile *string         `json:"currentFile,omitempty"`
+	Error       *string         `json:"error,omitempty"`
+	Filename    *string         `json:"filename,omitempty"`
+	FilesDone   int             `json:"filesDone"`
+	FilesTotal  int             `json:"filesTotal"`
+	FinishedAt  *time.Time      `json:"finishedAt,omitempty"`
+	Id          string          `json:"id"`
+	Sha256      *string         `json:"sha256,omitempty"`
+	SizeBytes   *int64          `json:"sizeBytes,omitempty"`
+	StartedAt   time.Time       `json:"startedAt"`
+	Status      BackupJobStatus `json:"status"`
+}
+
+// BackupJobStatus defines model for BackupJobStatus.
+type BackupJobStatus string
+
+// BackupListResponse defines model for BackupListResponse.
+type BackupListResponse struct {
+	Jobs []BackupJob `json:"jobs"`
+}
 
 // CutterCompStatus defines model for CutterCompStatus.
 type CutterCompStatus struct {
@@ -213,6 +244,12 @@ type UnauthorizedResponse = ErrorEnvelope
 
 // UnavailableResponse defines model for UnavailableResponse.
 type UnavailableResponse = ErrorEnvelope
+
+// CreateBackupParams defines parameters for CreateBackup.
+type CreateBackupParams struct {
+	// Async Run backup asynchronously as a background job (default true). Set false for legacy synchronous ZIP response.
+	Async *bool `form:"async,omitempty" json:"async,omitempty"`
+}
 
 // DeleteFileParams defines parameters for DeleteFile.
 type DeleteFileParams struct {

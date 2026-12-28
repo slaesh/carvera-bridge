@@ -39,6 +39,7 @@ func main() {
 	advertiseIP := flag.String("advertise-ip", envOr("CARVERA_ADVERTISE_IP", ""), "IP announced on UDP 3333 beacon")
 	beaconName := flag.String("name", envOr("CARVERA_NAME", "Carvera_Bridge"), "Machine name announced on UDP beacon")
 	safeMode := flag.Bool("safe-mode", envOr("CARVERA_SAFE_MODE", "true") != "false", "Block destructive MDI commands")
+	backupDir := flag.String("backup-dir", envOr("CARVERA_BACKUP_DIR", "/tmp/carvera-backups"), "Directory for storing async backup ZIP archives")
 	flag.Parse()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -112,6 +113,7 @@ func main() {
 		Token:        *token,
 		Name:         *beaconName,
 		RelayEnabled: relaySrv != nil,
+		BackupDir:    *backupDir,
 		RelayClients: func() int {
 			if relaySrv == nil {
 				return 0

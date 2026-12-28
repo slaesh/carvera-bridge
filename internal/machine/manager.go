@@ -507,6 +507,14 @@ func (m *Manager) PlayJob(rawPath string, ocodes bool) error {
 
 // CreateBackupZip downloads version, /sd listing, and key config/firmware files as a read-only ZIP.
 func (m *Manager) CreateBackupZip() ([]byte, error) {
+	return m.CreateBackupZipWithProgress(nil)
+}
+
+// CreateBackupZipWithProgress downloads key read-only files from /sd and reports per-file progress.
+func (m *Manager) CreateBackupZipWithProgress(onProgress func(file string, done, total int)) ([]byte, error) {
+	if onProgress != nil {
+		onProgress("sd_listing.txt", 0, 1)
+	}
 	entries, _, err := m.ListFiles("/sd")
 	if err != nil {
 		return nil, err
@@ -516,6 +524,18 @@ func (m *Manager) CreateBackupZip() ([]byte, error) {
 	for _, e := range entries {
 		present[e.Name] = true
 		fmt.Fprintf(&listing, "%s %d %s\n", e.Name, e.Size, e.Modified)
+	}
+
+	candidates := []string{"config.txt", "config.default", "config-override", "cartesian.grid", "FIRMWARE.CUR", "firmware.bin"}
+	targets := make([]string, 0, len(candidates))
+	for _, fname := range candidates {
+		if present[fname] {
+			targets = append(targets, fname)
+		}
+	}
+	total := len(targets)
+	if onProgress != nil {
+		onProgress("version.txt", 0, total)
 	}
 
 	var out bytes.Buffer
@@ -541,9 +561,9 @@ func (m *Manager) CreateBackupZip() ([]byte, error) {
 	if err := addEntry("sd_listing.txt", []byte(listing.String())); err != nil {
 		return nil, err
 	}
-	for _, fname := range []string{"config.txt", "config.default", "config-override", "cartesian.grid", "FIRMWARE.CUR", "firmware.bin"} {
-		if !present[fname] {
-			continue
+	for i, fname := range targets {
+		if onProgress != nil {
+			onProgress(fname, i, total)
 		}
 		data, err := m.DownloadFile("/sd/" + fname)
 		if err != nil {
@@ -554,6 +574,9 @@ func (m *Manager) CreateBackupZip() ([]byte, error) {
 		log.Printf("backup downloaded /sd/%s (%d bytes)", fname, len(data))
 		if err := addEntry(fname, data); err != nil {
 			return nil, err
+		}
+		if onProgress != nil {
+			onProgress(fname, i+1, total)
 		}
 		time.Sleep(300 * time.Millisecond)
 	}

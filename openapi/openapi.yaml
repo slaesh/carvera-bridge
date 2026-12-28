@@ -183,9 +183,94 @@ paths:
     post:
       operationId: createBackup
       tags: [files]
-      summary: Download read-only backup ZIP (version, listing, configs, FIRMWARE.CUR, SHA256SUMS)
+      summary: Create read-only backup ZIP (version, listing, configs, FIRMWARE.CUR, firmware.bin, SHA256SUMS)
+      description: Runs asynchronously by default and returns 202 with a BackupJob. Pass `?async=false` to stream the ZIP synchronously.
       security:
         - bearerAuth: []
+      parameters:
+        - name: async
+          in: query
+          required: false
+          description: Run backup asynchronously as a background job (default true). Set false for legacy synchronous ZIP response.
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: Synchronous backup ZIP archive (when async=false)
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        "202":
+          description: Asynchronous backup job queued/started (default when async=true)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackupJob"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+        "503":
+          $ref: "#/components/responses/UnavailableResponse"
+
+  /api/v1/backups:
+    get:
+      operationId: listBackups
+      tags: [files]
+      summary: List recent asynchronous backup jobs
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Recent backup jobs (newest first)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackupListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+
+  /api/v1/backups/{id}:
+    get:
+      operationId: getBackup
+      tags: [files]
+      summary: Get status of an asynchronous backup job
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Backup job status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BackupJob"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+
+  /api/v1/backups/{id}/download:
+    get:
+      operationId: downloadBackup
+      tags: [files]
+      summary: Download ZIP archive of a completed backup job
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
       responses:
         "200":
           description: Backup ZIP archive
@@ -196,10 +281,10 @@ paths:
                 format: binary
         "401":
           $ref: "#/components/responses/UnauthorizedResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
         "409":
           $ref: "#/components/responses/ConflictResponse"
-        "503":
-          $ref: "#/components/responses/UnavailableResponse"
 
   /api/v1/job/play:
     post:
@@ -655,3 +740,46 @@ components:
           type: array
           items:
             type: string
+
+    BackupJobStatus:
+      type: string
+      enum: [pending, running, completed, failed]
+
+    BackupJob:
+      type: object
+      required: [id, status, startedAt, filesDone, filesTotal]
+      properties:
+        id:
+          type: string
+        status:
+          $ref: "#/components/schemas/BackupJobStatus"
+        startedAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: string
+          format: date-time
+        currentFile:
+          type: string
+        filesDone:
+          type: integer
+        filesTotal:
+          type: integer
+        filename:
+          type: string
+        sizeBytes:
+          type: integer
+          format: int64
+        sha256:
+          type: string
+        error:
+          type: string
+
+    BackupListResponse:
+      type: object
+      required: [jobs]
+      properties:
+        jobs:
+          type: array
+          items:
+            $ref: "#/components/schemas/BackupJob"
