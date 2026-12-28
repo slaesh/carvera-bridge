@@ -1,0 +1,657 @@
+openapi: 3.0.3
+info:
+  title: Carvera Bridge API
+  version: 0.1.0
+  description: |
+    HTTP REST and WebSocket API for bridging a Makera Carvera (USB Serial or WiFi TCP)
+    onto Ethernet/LAN. Single source of truth for Go server DTOs and TypeScript clients.
+servers:
+  - url: http://localhost:8080
+    description: Local bridge instance
+
+tags:
+  - name: system
+  - name: files
+  - name: job
+  - name: control
+
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      tags: [system]
+      summary: Liveness and connection health
+      responses:
+        "200":
+          description: Bridge health status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /api/v1/info:
+    get:
+      operationId: getInfo
+      tags: [system]
+      summary: Machine and bridge metadata
+      responses:
+        "200":
+          description: Bridge and firmware information
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InfoResponse"
+
+  /api/v1/status:
+    get:
+      operationId: getStatus
+      tags: [system]
+      summary: Latest parsed machine status snapshot
+      responses:
+        "200":
+          description: Current status snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusEvent"
+
+  /api/v1/files:
+    get:
+      operationId: listFiles
+      tags: [files]
+      summary: List SD card directory entries
+      parameters:
+        - name: dir
+          in: query
+          required: false
+          schema:
+            type: string
+            default: /sd/gcodes
+      responses:
+        "200":
+          description: Directory listing
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileListResponse"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+        "503":
+          $ref: "#/components/responses/UnavailableResponse"
+
+    delete:
+      operationId: deleteFile
+      tags: [files]
+      summary: Delete a file under /sd/gcodes/
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Deleted successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/ForbiddenResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+
+  /api/v1/files/upload:
+    post:
+      operationId: uploadFile
+      tags: [files]
+      summary: Upload a G-code file to /sd/gcodes/ via XMODEM
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: name
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: skipIfSame
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: true
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Upload completed (or skipped if identical MD5)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadResponse"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+        "503":
+          $ref: "#/components/responses/UnavailableResponse"
+
+  /api/v1/files/download:
+    get:
+      operationId: downloadFile
+      tags: [files]
+      summary: Read-only download of a file from /sd/
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Raw file contents
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+
+  /api/v1/backup:
+    post:
+      operationId: createBackup
+      tags: [files]
+      summary: Download read-only backup ZIP (version, listing, configs, FIRMWARE.CUR, SHA256SUMS)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Backup ZIP archive
+          content:
+            application/zip:
+              schema:
+                type: string
+                format: binary
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+        "503":
+          $ref: "#/components/responses/UnavailableResponse"
+
+  /api/v1/job/play:
+    post:
+      operationId: playJob
+      tags: [job]
+      summary: Start playing a file on the SD card
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PlayJobRequest"
+      responses:
+        "200":
+          description: Job started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+
+  /api/v1/job/pause:
+    post:
+      operationId: pauseJob
+      tags: [job]
+      summary: Pause current job
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Pause sent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+
+  /api/v1/job/resume:
+    post:
+      operationId: resumeJob
+      tags: [job]
+      summary: Resume paused job
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Resume sent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+
+  /api/v1/job/abort:
+    post:
+      operationId: abortJob
+      tags: [job]
+      summary: Immediate E-Stop / Abort (0x18 realtime bypass)
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Abort sent
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+
+  /api/v1/mdi:
+    post:
+      operationId: sendMdi
+      tags: [control]
+      summary: Send a single G-code/M-code/console command
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MdiRequest"
+      responses:
+        "200":
+          description: Command response lines
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MdiResponse"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/ForbiddenResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+
+  responses:
+    ErrorResponse:
+      description: Bad request
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    UnauthorizedResponse:
+      description: Missing or invalid bearer token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    ForbiddenResponse:
+      description: Operation blocked by safety guard
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    ConflictResponse:
+      description: Transport currently owned by TCP controller relay or busy transfer
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+    UnavailableResponse:
+      description: Machine transport not connected
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorEnvelope"
+
+  schemas:
+    SessionOwner:
+      type: string
+      enum: [bridge, relay, transfer]
+
+    WireProtocol:
+      type: string
+      enum: [makera, smoothie]
+
+    ErrorEnvelope:
+      type: object
+      required: [error, code]
+      properties:
+        error:
+          type: string
+        code:
+          type: string
+
+    OkResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+        message:
+          type: string
+
+    HealthResponse:
+      type: object
+      required: [ok, connected, owner, protocol]
+      properties:
+        ok:
+          type: boolean
+        connected:
+          type: boolean
+        owner:
+          $ref: "#/components/schemas/SessionOwner"
+        protocol:
+          $ref: "#/components/schemas/WireProtocol"
+
+    InfoResponse:
+      type: object
+      required: [name, version, connected, transport, protocol, owner, relayEnabled, relayClients]
+      properties:
+        name:
+          type: string
+        version:
+          type: string
+        firmwareVersion:
+          type: string
+        connected:
+          type: boolean
+        transport:
+          type: string
+        protocol:
+          $ref: "#/components/schemas/WireProtocol"
+        owner:
+          $ref: "#/components/schemas/SessionOwner"
+        relayEnabled:
+          type: boolean
+        relayClients:
+          type: integer
+
+    Vec4:
+      type: object
+      required: [x, y, z, a]
+      properties:
+        x:
+          type: number
+          format: double
+        y:
+          type: number
+          format: double
+        z:
+          type: number
+          format: double
+        a:
+          type: number
+          format: double
+
+    FeedStatus:
+      type: object
+      required: [current, target, overridePct]
+      properties:
+        current:
+          type: number
+          format: double
+        target:
+          type: number
+          format: double
+        overridePct:
+          type: integer
+
+    SpindleStatus:
+      type: object
+      required: [currentRpm, targetRpm, overridePct]
+      properties:
+        currentRpm:
+          type: number
+          format: double
+        targetRpm:
+          type: number
+          format: double
+        overridePct:
+          type: number
+          format: double
+        vacuumMode:
+          type: integer
+        tempC:
+          type: number
+          format: double
+        extOutMode:
+          type: integer
+
+    ToolStatus:
+      type: object
+      required: [current, tlo, target]
+      properties:
+        current:
+          type: integer
+        tlo:
+          type: number
+          format: double
+        target:
+          type: integer
+        targetColletSize:
+          type: number
+          format: double
+
+    LaserStatus:
+      type: object
+      required: [mode, state, testing, power, scale]
+      properties:
+        mode:
+          type: integer
+        state:
+          type: integer
+        testing:
+          type: integer
+        power:
+          type: number
+          format: double
+        scale:
+          type: number
+          format: double
+
+    JobStatus:
+      type: object
+      required: [playing, line, percent, elapsedSec]
+      properties:
+        playing:
+          type: boolean
+        line:
+          type: integer
+        percent:
+          type: integer
+        elapsedSec:
+          type: integer
+
+    CutterCompStatus:
+      type: object
+      required: [mode, radius, nominalDiameter, wear]
+      properties:
+        mode:
+          type: integer
+        radius:
+          type: number
+          format: double
+        nominalDiameter:
+          type: number
+          format: double
+        wear:
+          type: number
+          format: double
+
+    MachineStatus:
+      type: object
+      required: [state, mpos, wpos, rotationAngle, activeCoordSystem]
+      properties:
+        state:
+          type: string
+        mpos:
+          $ref: "#/components/schemas/Vec4"
+        wpos:
+          $ref: "#/components/schemas/Vec4"
+        rotationAngle:
+          type: number
+          format: double
+        activeCoordSystem:
+          type: integer
+        feed:
+          $ref: "#/components/schemas/FeedStatus"
+        spindle:
+          $ref: "#/components/schemas/SpindleStatus"
+        tool:
+          $ref: "#/components/schemas/ToolStatus"
+        probeVoltage:
+          type: number
+          format: double
+        laser:
+          $ref: "#/components/schemas/LaserStatus"
+        job:
+          $ref: "#/components/schemas/JobStatus"
+        atcState:
+          type: integer
+        maxDelta:
+          type: number
+          format: double
+        haltReason:
+          type: integer
+        cutterComp:
+          $ref: "#/components/schemas/CutterCompStatus"
+
+    StatusEvent:
+      type: object
+      required: [type, ts, connected, protocol, owner]
+      properties:
+        type:
+          type: string
+          enum: [status]
+        ts:
+          type: string
+          format: date-time
+        connected:
+          type: boolean
+        protocol:
+          $ref: "#/components/schemas/WireProtocol"
+        owner:
+          $ref: "#/components/schemas/SessionOwner"
+        machine:
+          $ref: "#/components/schemas/MachineStatus"
+
+    FileEntry:
+      type: object
+      required: [name, path, isDir, size]
+      properties:
+        name:
+          type: string
+        path:
+          type: string
+        isDir:
+          type: boolean
+        size:
+          type: integer
+          format: int64
+        modified:
+          type: string
+
+    FileListResponse:
+      type: object
+      required: [dir, entries]
+      properties:
+        dir:
+          type: string
+        entries:
+          type: array
+          items:
+            $ref: "#/components/schemas/FileEntry"
+
+    UploadResponse:
+      type: object
+      required: [path, bytes, md5, skipped, durationMs]
+      properties:
+        path:
+          type: string
+        bytes:
+          type: integer
+          format: int64
+        md5:
+          type: string
+        skipped:
+          type: boolean
+        durationMs:
+          type: integer
+          format: int64
+
+    PlayJobRequest:
+      type: object
+      required: [path]
+      properties:
+        path:
+          type: string
+        ocodes:
+          type: boolean
+          default: false
+
+    MdiRequest:
+      type: object
+      required: [command]
+      properties:
+        command:
+          type: string
+
+    MdiResponse:
+      type: object
+      required: [command, lines]
+      properties:
+        command:
+          type: string
+        lines:
+          type: array
+          items:
+            type: string

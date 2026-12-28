@@ -1,0 +1,530 @@
+package machine
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/slaesh/carvera-bridge/internal/protocol"
+	"github.com/slaesh/carvera-bridge/internal/transport"
+	"github.com/slaesh/carvera-bridge/internal/xmodem"
+)
+
+type Owner string
+
+const (
+	OwnerBridge   Owner = "bridge"
+	OwnerRelay    Owner = "relay"
+	OwnerTransfer Owner = "transfer"
+)
+
+var (
+	ErrBusyRelay   = errors.New("transport owned by controller relay")
+	ErrBusyXfer    = errors.New("transport busy with file transfer")
+	ErrNotConn     = errors.New("machine not connected")
+)
+
+type FileEntry struct {
+	Name     string `json:"name"`
+	Path     string `json:"path"`
+	IsDir    bool   `json:"isDir"`
+	Size     int64  `json:"size"`
+	Modified string `json:"modified,omitempty"`
+}
+
+type Snapshot struct {
+	Connected       bool
+	Protocol        protocol.WireProtocol
+	Owner           Owner
+	FirmwareVersion string
+	Status          *protocol.MachineStatus
+	UpdatedAt       time.Time
+}
+
+// Manager coordinates exclusive access to one Carvera transport across REST, polling, and relay.
+type Manager struct {
+	tr       transport.Transport
+	safeMode bool
+
+	mu        sync.Mutex
+	opMu      sync.Mutex // serializes normal commands/polls/transfers (bypassed by E-Stop!)
+	session   *protocol.Session
+	connected bool
+	owner     Owner
+	fwVer     string
+	status    *protocol.MachineStatus
+	updatedAt time.Time
+	onStatus  func(Snapshot)
+}
+
+func NewManager(tr transport.Transport, safeMode bool) *Manager {
+	return &Manager{
+		tr:       tr,
+		safeMode: safeMode,
+		session:  protocol.NewSession(protocol.ProtoMakera),
+		owner:    OwnerBridge,
+	}
+}
+
+func (m *Manager) OnStatus(fn func(Snapshot)) {
+	m.mu.Lock()
+	m.onStatus = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) TransportAddress() string { return m.tr.Address() }
+
+func (m *Manager) Connect(ctx context.Context) error {
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if err := m.tr.Open(ctx); err != nil {
+		m.mu.Lock()
+		m.connected = false
+		m.mu.Unlock()
+		return err
+	}
+	m.mu.Lock()
+	m.connected = true
+	m.owner = OwnerBridge
+	m.session.ResetParser()
+	m.mu.Unlock()
+
+	if lines, err := m.execCommandLocked("version", 1200*time.Millisecond); err == nil && len(lines) > 0 {
+		m.mu.Lock()
+		m.fwVer = strings.TrimSpace(strings.TrimPrefix(lines[0], "version ="))
+		m.mu.Unlock()
+	}
+	return nil
+}
+
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	m.connected = false
+	m.mu.Unlock()
+	return m.tr.Close()
+}
+
+func (m *Manager) Snapshot() Snapshot {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var stCopy *protocol.MachineStatus
+	if m.status != nil {
+		cp := *m.status
+		stCopy = &cp
+	}
+	return Snapshot{
+		Connected:       m.connected,
+		Protocol:        m.session.Name(),
+		Owner:           m.owner,
+		FirmwareVersion: m.fwVer,
+		Status:          stCopy,
+		UpdatedAt:       m.updatedAt,
+	}
+}
+
+func (m *Manager) checkWritable() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.connected {
+		return ErrNotConn
+	}
+	if m.owner == OwnerRelay {
+		return ErrBusyRelay
+	}
+	if m.owner == OwnerTransfer {
+		return ErrBusyXfer
+	}
+	return nil
+}
+
+// PollStatus sends `?` and updates the cached MachineStatus.
+func (m *Manager) PollStatus() error {
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	if !m.opMu.TryLock() {
+		return nil
+	}
+	defer m.opMu.Unlock()
+
+	if _, err := m.tr.Write(m.session.EncodeRealtime('?')); err != nil {
+		m.mu.Lock()
+		m.connected = false
+		m.mu.Unlock()
+		return err
+	}
+	msgs := m.readMessages(500 * time.Millisecond)
+	var updated bool
+	for _, msg := range msgs {
+		if msg.Kind == protocol.MessageLine && strings.Contains(msg.Text, "<") && strings.Contains(msg.Text, ">") {
+			if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
+				m.mu.Lock()
+				m.status = &st
+				m.updatedAt = time.Now().UTC()
+				cb := m.onStatus
+				m.mu.Unlock()
+				updated = true
+				if cb != nil {
+					cb(m.Snapshot())
+				}
+			}
+		}
+	}
+	_ = updated
+	return nil
+}
+
+// Abort immediately writes realtime 0x18 bypassing normal polling locks.
+func (m *Manager) Abort() error {
+	m.mu.Lock()
+	conn := m.connected
+	owner := m.owner
+	frame := m.session.EncodeRealtime(0x18)
+	m.mu.Unlock()
+	if !conn {
+		return ErrNotConn
+	}
+	if owner == OwnerRelay {
+		return ErrBusyRelay
+	}
+	_, err := m.tr.Write(frame)
+	return err
+}
+
+func (m *Manager) SendRealtime(ch byte) error {
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	_, err := m.tr.Write(m.session.EncodeRealtime(ch))
+	return err
+}
+
+func (m *Manager) SendMDI(cmd string) ([]string, error) {
+	if err := ValidateMDICommand(cmd, m.safeMode); err != nil {
+		return nil, err
+	}
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	return m.execCommandLocked(cmd, 1500*time.Millisecond)
+}
+
+func (m *Manager) ListFiles(dir string) ([]FileEntry, string, error) {
+	cleanDir, err := ValidateDirPath(dir)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := m.checkWritable(); err != nil {
+		return nil, "", err
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	lines, err := m.execLoadCommandLocked("ls -e -s "+protocol.EscapePath(cleanDir), 2500*time.Millisecond)
+	if err != nil {
+		return nil, cleanDir, err
+	}
+	var entries []FileEntry
+	for _, raw := range lines {
+		fields := strings.Fields(strings.TrimSpace(raw))
+		if len(fields) == 0 {
+			continue
+		}
+		name := fields[0]
+		isDir := strings.HasSuffix(name, "/")
+		var size int64
+		if len(fields) > 1 {
+			size, _ = strconv.ParseInt(fields[1], 10, 64)
+		}
+		mod := ""
+		if len(fields) > 2 {
+			mod = fields[2]
+		}
+		entries = append(entries, FileEntry{
+			Name:     strings.TrimSuffix(name, "/"),
+			Path:     path.Join(cleanDir, strings.TrimSuffix(name, "/")),
+			IsDir:    isDir,
+			Size:     size,
+			Modified: mod,
+		})
+	}
+	return entries, cleanDir, nil
+}
+
+func (m *Manager) UploadGcode(name string, data []byte, skipIfSame bool) (string, string, bool, int64, error) {
+	target, err := ValidateGcodePath("/sd/gcodes/" + path.Base(strings.TrimSpace(name)))
+	if err != nil {
+		return "", "", false, 0, err
+	}
+	if err := m.checkWritable(); err != nil {
+		return target, "", false, 0, err
+	}
+	t0 := time.Now()
+	sum := md5.Sum(data)
+	localMD5 := hex.EncodeToString(sum[:])
+
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if skipIfSame {
+		if lines, err := m.execLoadCommandLocked("md5sum "+protocol.EscapePath(target)+" -e", 1500*time.Millisecond); err == nil && len(lines) > 0 {
+			remoteMD5 := strings.Fields(strings.TrimSpace(lines[0]))
+			if len(remoteMD5) > 0 && strings.EqualFold(remoteMD5[0], localMD5) {
+				return target, localMD5, true, time.Since(t0).Milliseconds(), nil
+			}
+		}
+	}
+
+	m.mu.Lock()
+	m.owner = OwnerTransfer
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		if m.owner == OwnerTransfer {
+			m.owner = OwnerBridge
+		}
+		m.mu.Unlock()
+	}()
+
+	if _, err := m.tr.Write(m.session.EncodeFileCommand("upload " + protocol.EscapePath(target))); err != nil {
+		return target, "", false, 0, err
+	}
+	md5Hex, err := xmodem.SendFramed(m.tr, data, nil)
+	if err != nil {
+		return target, "", false, 0, err
+	}
+	return target, md5Hex, false, time.Since(t0).Milliseconds(), nil
+}
+
+func (m *Manager) DownloadFile(rawPath string) ([]byte, error) {
+	clean, err := ValidateDownloadPath(rawPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	m.mu.Lock()
+	m.owner = OwnerTransfer
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		if m.owner == OwnerTransfer {
+			m.owner = OwnerBridge
+		}
+		m.mu.Unlock()
+	}()
+
+	if _, err := m.tr.Write(m.session.EncodeFileCommand("download " + protocol.EscapePath(clean))); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if _, _, err := xmodem.RecvFramed(m.tr, &buf, nil); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func (m *Manager) DeleteGcode(rawPath string) error {
+	clean, err := ValidateGcodePath(rawPath)
+	if err != nil {
+		return err
+	}
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	_, err = m.execCommandLocked("rm "+protocol.EscapePath(clean)+" -e", 1500*time.Millisecond)
+	return err
+}
+
+func (m *Manager) PlayJob(rawPath string, ocodes bool) error {
+	clean, err := ValidateGcodePath(rawPath)
+	if err != nil {
+		return err
+	}
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	cmd := "play " + protocol.EscapePath(clean)
+	if ocodes {
+		cmd += " -O"
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	_, err = m.execCommandLocked(cmd, 1500*time.Millisecond)
+	return err
+}
+
+// CreateBackupZip downloads version, /sd listing, and key config/firmware files as a read-only ZIP.
+func (m *Manager) CreateBackupZip() ([]byte, error) {
+	entries, _, err := m.ListFiles("/sd")
+	if err != nil {
+		return nil, err
+	}
+	present := map[string]bool{}
+	var listing strings.Builder
+	for _, e := range entries {
+		present[e.Name] = true
+		fmt.Fprintf(&listing, "%s %d %s\n", e.Name, e.Size, e.Modified)
+	}
+
+	var out bytes.Buffer
+	zw := zip.NewWriter(&out)
+	var sums []string
+
+	addEntry := func(name string, data []byte) error {
+		w, err := zw.Create(name)
+		if err != nil {
+			return err
+		}
+		if _, err := w.Write(data); err != nil {
+			return err
+		}
+		h := sha256.Sum256(data)
+		sums = append(sums, fmt.Sprintf("%s  %s", hex.EncodeToString(h[:]), name))
+		return nil
+	}
+
+	if err := addEntry("version.txt", []byte(m.Snapshot().FirmwareVersion+"\n")); err != nil {
+		return nil, err
+	}
+	if err := addEntry("sd_listing.txt", []byte(listing.String())); err != nil {
+		return nil, err
+	}
+	for _, fname := range []string{"config.txt", "config.default", "config-override", "cartesian.grid", "FIRMWARE.CUR"} {
+		if !present[fname] {
+			continue
+		}
+		data, err := m.DownloadFile("/sd/" + fname)
+		if err != nil {
+			continue
+		}
+		if err := addEntry(fname, data); err != nil {
+			return nil, err
+		}
+	}
+	if err := addEntry("SHA256SUMS", []byte(strings.Join(sums, "\n")+"\n")); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// AcquireForRelay grants exclusive transport access to a TCP :2222 controller client.
+func (m *Manager) AcquireForRelay() (transport.Transport, func(), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !m.connected {
+		return nil, nil, ErrNotConn
+	}
+	if m.owner != OwnerBridge {
+		return nil, nil, ErrBusyRelay
+	}
+	m.owner = OwnerRelay
+	release := func() {
+		m.mu.Lock()
+		if m.owner == OwnerRelay {
+			m.owner = OwnerBridge
+			m.session.ResetParser()
+		}
+		m.mu.Unlock()
+	}
+	return m.tr, release, nil
+}
+
+func (m *Manager) execCommandLocked(cmd string, wait time.Duration) ([]string, error) {
+	if _, err := m.tr.Write(m.session.EncodeCommand(cmd)); err != nil {
+		return nil, err
+	}
+	msgs := m.readMessages(wait)
+	var lines []string
+	for _, msg := range msgs {
+		if msg.Kind == protocol.MessageLine && msg.Text != "" {
+			lines = append(lines, msg.Text)
+		}
+	}
+	return lines, nil
+}
+
+func (m *Manager) execLoadCommandLocked(cmd string, wait time.Duration) ([]string, error) {
+	if _, err := m.tr.Write(m.session.EncodeCommand(cmd)); err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(wait)
+	buf := make([]byte, 8192)
+	var raw strings.Builder
+	for time.Now().Before(deadline) {
+		_ = m.tr.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		n, err := m.tr.Read(buf)
+		if n > 0 {
+			msgs := m.session.Feed(buf[:n], true)
+			done := false
+			for _, msg := range msgs {
+				switch msg.Kind {
+				case protocol.MessageLoadChunk:
+					raw.WriteString(msg.Text)
+					raw.WriteByte('\n')
+				case protocol.MessageLoadEOF, protocol.MessageLoadError:
+					done = true
+				}
+			}
+			if done {
+				break
+			}
+		}
+		if err != nil {
+			continue
+		}
+	}
+	var lines []string
+	for _, l := range strings.Split(raw.String(), "\n") {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, strings.TrimSpace(l))
+		}
+	}
+	return lines, nil
+}
+
+func (m *Manager) readMessages(wait time.Duration) []protocol.ParsedMessage {
+	deadline := time.Now().Add(wait)
+	buf := make([]byte, 4096)
+	var out []protocol.ParsedMessage
+	for time.Now().Before(deadline) {
+		_ = m.tr.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		n, err := m.tr.Read(buf)
+		if n > 0 {
+			out = append(out, m.session.Feed(buf[:n], true)...)
+			if len(out) > 0 {
+				// Short tail window to collect adjacent lines
+				tail := time.Now().Add(80 * time.Millisecond)
+				if tail.Before(deadline) {
+					deadline = tail
+				}
+			}
+		}
+		if err != nil && len(out) > 0 {
+			break
+		}
+	}
+	return out
+}

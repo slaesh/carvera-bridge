@@ -1,0 +1,15 @@
+services:
+  carvera-bridge:
+    build: .
+    container_name: carvera-bridge
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      # Auto-discovers on UDP 3333 if empty:
+      CARVERA_TRANSPORT: ""
+      CARVERA_LISTEN: ":8080"
+      CARVERA_TOKEN: "change-me"
+      CARVERA_RELAY: ":2222"
+      CARVERA_ADVERTISE_IP: ""
+      CARVERA_NAME: "Carvera_Bridge"
+      CARVERA_SAFE_MODE: "true"

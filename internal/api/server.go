@@ -1,0 +1,333 @@
+package api
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/slaesh/carvera-bridge/internal/machine"
+)
+
+const BridgeVersion = "0.1.0"
+
+type Config struct {
+	Token        string
+	Name         string
+	RelayEnabled bool
+	RelayClients func() int
+	AllowOrigin  string
+}
+
+type Server struct {
+	mgr *machine.Manager
+	cfg Config
+	mux *http.ServeMux
+}
+
+func NewServer(mgr *machine.Manager, cfg Config) *Server {
+	if cfg.Name == "" {
+		cfg.Name = "Carvera Bridge"
+	}
+	if cfg.AllowOrigin == "" {
+		cfg.AllowOrigin = "*"
+	}
+	s := &Server{mgr: mgr, cfg: cfg, mux: http.NewServeMux()}
+	s.routes()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Access-Control-Allow-Origin", s.cfg.AllowOrigin)
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) routes() {
+	s.mux.HandleFunc("GET /health", s.handleHealth)
+	s.mux.HandleFunc("GET /api/v1/info", s.handleInfo)
+	s.mux.HandleFunc("GET /api/v1/status", s.handleStatus)
+	s.mux.HandleFunc("GET /api/v1/files", s.handleListFiles)
+	s.mux.HandleFunc("DELETE /api/v1/files", s.withAuth(s.handleDeleteFile))
+	s.mux.HandleFunc("POST /api/v1/files/upload", s.withAuth(s.handleUpload))
+	s.mux.HandleFunc("GET /api/v1/files/download", s.withAuth(s.handleDownload))
+	s.mux.HandleFunc("POST /api/v1/backup", s.withAuth(s.handleBackup))
+	s.mux.HandleFunc("POST /api/v1/job/play", s.withAuth(s.handlePlay))
+	s.mux.HandleFunc("POST /api/v1/job/pause", s.withAuth(s.handlePause))
+	s.mux.HandleFunc("POST /api/v1/job/resume", s.withAuth(s.handleResume))
+	s.mux.HandleFunc("POST /api/v1/job/abort", s.withAuth(s.handleAbort))
+	s.mux.HandleFunc("POST /api/v1/mdi", s.withAuth(s.handleMDI))
+	s.mux.HandleFunc("GET /api/v1/events", s.handleSSE)
+}
+
+func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.Token != "" {
+			auth := r.Header.Get("Authorization")
+			want := "Bearer " + s.cfg.Token
+			if subtle.ConstantTimeCompare([]byte(auth), []byte(want)) != 1 {
+				writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+				return
+			}
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	snap := s.mgr.Snapshot()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"connected": snap.Connected,
+		"owner":     snap.Owner,
+		"protocol":  snap.Protocol,
+	})
+}
+
+func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
+	snap := s.mgr.Snapshot()
+	clients := 0
+	if s.cfg.RelayClients != nil {
+		clients = s.cfg.RelayClients()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":            s.cfg.Name,
+		"version":         BridgeVersion,
+		"firmwareVersion": snap.FirmwareVersion,
+		"connected":       snap.Connected,
+		"transport":       s.mgr.TransportAddress(),
+		"protocol":        snap.Protocol,
+		"owner":           snap.Owner,
+		"relayEnabled":    s.cfg.RelayEnabled,
+		"relayClients":    clients,
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
+	snap := s.mgr.Snapshot()
+	ts := snap.UpdatedAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	payload := map[string]any{
+		"type":      "status",
+		"ts":        ts.Format(time.RFC3339Nano),
+		"connected": snap.Connected,
+		"protocol":  snap.Protocol,
+		"owner":     snap.Owner,
+	}
+	if snap.Status != nil {
+		payload["machine"] = snap.Status
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
+	dir := r.URL.Query().Get("dir")
+	entries, cleanDir, err := s.mgr.ListFiles(dir)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if entries == nil {
+		entries = []machine.FileEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dir":     cleanDir,
+		"entries": entries,
+	})
+}
+
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "bad_request", "query parameter 'name' is required")
+		return
+	}
+	skip := r.URL.Query().Get("skipIfSame") != "false"
+	data, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	p, md5Hex, skipped, durMs, err := s.mgr.UploadGcode(name, data, skip)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":       p,
+		"bytes":      int64(len(data)),
+		"md5":        md5Hex,
+		"skipped":    skipped,
+		"durationMs": durMs,
+	})
+}
+
+func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
+	rawPath := r.URL.Query().Get("path")
+	data, err := s.mgr.DownloadFile(rawPath)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
+	rawPath := r.URL.Query().Get("path")
+	if err := s.mgr.DeleteGcode(rawPath); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleBackup(w http.ResponseWriter, _ *http.Request) {
+	zipData, err := s.mgr.CreateBackupZip()
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	name := fmt.Sprintf("carvera-backup-%s.zip", time.Now().Format("2006-01-02_150405"))
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, name))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(zipData)
+}
+
+func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Path   string `json:"path"`
+		Ocodes bool   `json:"ocodes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	if err := s.mgr.PlayJob(req.Path, req.Ocodes); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handlePause(w http.ResponseWriter, _ *http.Request) {
+	if err := s.mgr.SendRealtime('!'); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleResume(w http.ResponseWriter, _ *http.Request) {
+	if err := s.mgr.SendRealtime('~'); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleAbort(w http.ResponseWriter, _ *http.Request) {
+	if err := s.mgr.Abort(); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "abort sent (0x18)"})
+}
+
+func (s *Server) handleMDI(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Command string `json:"command"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	lines, err := s.mgr.SendMDI(req.Command)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	if lines == nil {
+		lines = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"command": req.Command,
+		"lines":   lines,
+	})
+}
+
+// handleSSE streams live status snapshots over Server-Sent Events (zero dependencies).
+func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "no_flusher", "streaming unsupported")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		snap := s.mgr.Snapshot()
+		payload := map[string]any{
+			"type":      "status",
+			"ts":        time.Now().UTC().Format(time.RFC3339Nano),
+			"connected": snap.Connected,
+			"protocol":  snap.Protocol,
+			"owner":     snap.Owner,
+		}
+		if snap.Status != nil {
+			payload["machine"] = snap.Status
+		}
+		b, _ := json.Marshal(payload)
+		fmt.Fprintf(w, "data: %s\n\n", b)
+		flusher.Flush()
+
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, body any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]string{
+		"code":  code,
+		"error": msg,
+	})
+}
+
+func writeDomainError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, machine.ErrForbiddenPath), errors.Is(err, machine.ErrForbiddenMDI):
+		writeError(w, http.StatusForbidden, "forbidden", err.Error())
+	case errors.Is(err, machine.ErrBusyRelay), errors.Is(err, machine.ErrBusyXfer):
+		writeError(w, http.StatusConflict, "conflict", err.Error())
+	case errors.Is(err, machine.ErrNotConn):
+		writeError(w, http.StatusServiceUnavailable, "unavailable", err.Error())
+	default:
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	}
+}
