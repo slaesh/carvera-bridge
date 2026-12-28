@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/slaesh/carvera-bridge/internal/api/generated"
 	"github.com/slaesh/carvera-bridge/internal/machine"
 )
 
@@ -85,11 +86,11 @@ func (s *Server) withAuth(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	snap := s.mgr.Snapshot()
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":        true,
-		"connected": snap.Connected,
-		"owner":     snap.Owner,
-		"protocol":  snap.Protocol,
+	writeJSON(w, http.StatusOK, generated.HealthResponse{
+		Ok:        true,
+		Connected: snap.Connected,
+		Owner:     generated.SessionOwner(snap.Owner),
+		Protocol:  generated.WireProtocol(snap.Protocol),
 	})
 }
 
@@ -99,16 +100,21 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 	if s.cfg.RelayClients != nil {
 		clients = s.cfg.RelayClients()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"name":            s.cfg.Name,
-		"version":         BridgeVersion,
-		"firmwareVersion": snap.FirmwareVersion,
-		"connected":       snap.Connected,
-		"transport":       s.mgr.TransportAddress(),
-		"protocol":        snap.Protocol,
-		"owner":           snap.Owner,
-		"relayEnabled":    s.cfg.RelayEnabled,
-		"relayClients":    clients,
+	var fw *string
+	if snap.FirmwareVersion != "" {
+		v := snap.FirmwareVersion
+		fw = &v
+	}
+	writeJSON(w, http.StatusOK, generated.InfoResponse{
+		Name:            s.cfg.Name,
+		Version:         BridgeVersion,
+		FirmwareVersion: fw,
+		Connected:       snap.Connected,
+		Transport:       s.mgr.TransportAddress(),
+		Protocol:        generated.WireProtocol(snap.Protocol),
+		Owner:           generated.SessionOwner(snap.Owner),
+		RelayEnabled:    s.cfg.RelayEnabled,
+		RelayClients:    clients,
 	})
 }
 
@@ -138,12 +144,24 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	if entries == nil {
-		entries = []machine.FileEntry{}
+	out := make([]generated.FileEntry, 0, len(entries))
+	for _, e := range entries {
+		var mod *string
+		if e.Modified != "" {
+			m := e.Modified
+			mod = &m
+		}
+		out = append(out, generated.FileEntry{
+			Name:     e.Name,
+			Path:     e.Path,
+			IsDir:    e.IsDir,
+			Size:     e.Size,
+			Modified: mod,
+		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"dir":     cleanDir,
-		"entries": entries,
+	writeJSON(w, http.StatusOK, generated.FileListResponse{
+		Dir:     cleanDir,
+		Entries: out,
 	})
 }
 
@@ -164,12 +182,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"path":       p,
-		"bytes":      int64(len(data)),
-		"md5":        md5Hex,
-		"skipped":    skipped,
-		"durationMs": durMs,
+	writeJSON(w, http.StatusOK, generated.UploadResponse{
+		Path:       p,
+		Bytes:      int64(len(data)),
+		Md5:        md5Hex,
+		Skipped:    skipped,
+		DurationMs: durMs,
 	})
 }
 
@@ -191,7 +209,7 @@ func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, generated.OkResponse{Ok: true})
 }
 
 func (s *Server) handleBackup(w http.ResponseWriter, _ *http.Request) {
@@ -208,19 +226,17 @@ func (s *Server) handleBackup(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Path   string `json:"path"`
-		Ocodes bool   `json:"ocodes"`
-	}
+	var req generated.PlayJobRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
 	}
-	if err := s.mgr.PlayJob(req.Path, req.Ocodes); err != nil {
+	ocodes := req.Ocodes != nil && *req.Ocodes
+	if err := s.mgr.PlayJob(req.Path, ocodes); err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, generated.OkResponse{Ok: true})
 }
 
 func (s *Server) handlePause(w http.ResponseWriter, _ *http.Request) {
@@ -228,7 +244,7 @@ func (s *Server) handlePause(w http.ResponseWriter, _ *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, generated.OkResponse{Ok: true})
 }
 
 func (s *Server) handleResume(w http.ResponseWriter, _ *http.Request) {
@@ -236,7 +252,7 @@ func (s *Server) handleResume(w http.ResponseWriter, _ *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, generated.OkResponse{Ok: true})
 }
 
 func (s *Server) handleAbort(w http.ResponseWriter, _ *http.Request) {
@@ -244,13 +260,12 @@ func (s *Server) handleAbort(w http.ResponseWriter, _ *http.Request) {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "abort sent (0x18)"})
+	msg := "abort sent (0x18)"
+	writeJSON(w, http.StatusOK, generated.OkResponse{Ok: true, Message: &msg})
 }
 
 func (s *Server) handleMDI(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Command string `json:"command"`
-	}
+	var req generated.MdiRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
 		return
@@ -263,9 +278,9 @@ func (s *Server) handleMDI(w http.ResponseWriter, r *http.Request) {
 	if lines == nil {
 		lines = []string{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"command": req.Command,
-		"lines":   lines,
+	writeJSON(w, http.StatusOK, generated.MdiResponse{
+		Command: req.Command,
+		Lines:   lines,
 	})
 }
 
@@ -313,9 +328,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 }
 
 func writeError(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, map[string]string{
-		"code":  code,
-		"error": msg,
+	writeJSON(w, status, generated.ErrorEnvelope{
+		Code:  code,
+		Error: msg,
 	})
 }
 
