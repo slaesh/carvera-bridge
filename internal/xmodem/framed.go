@@ -330,7 +330,7 @@ func RecvFramedIfModified(rw IO, dst io.Writer, ifMatchMD5 string, onProgress fu
 
 	actualMD5 := hex.EncodeToString(h.Sum(nil))
 	if expectedMD5 != "" && expectedMD5 != actualMD5 {
-		return received, actualMD5, ErrMD5Invalid
+		return received, actualMD5, fmt.Errorf("%w (expected=%s actual=%s bytes=%d)", ErrMD5Invalid, expectedMD5, actualMD5, received)
 	}
 	return received, actualMD5, nil
 }
