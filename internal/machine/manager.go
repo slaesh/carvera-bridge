@@ -334,7 +334,7 @@ func (m *Manager) ListFiles(dir string) ([]FileEntry, string, error) {
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	lines, err := m.execLoadCommandLocked("ls -e -s "+protocol.EscapePath(cleanDir), 2500*time.Millisecond)
+	lines, err := m.execLoadCommandLocked("ls -e -s "+protocol.EscapePath(cleanDir), 5000*time.Millisecond)
 	if err != nil {
 		return nil, cleanDir, err
 	}
@@ -603,28 +603,42 @@ func (m *Manager) execLoadCommandLocked(cmd string, wait time.Duration) ([]strin
 	deadline := time.Now().Add(wait)
 	buf := make([]byte, 8192)
 	var raw strings.Builder
+	totalBytes := 0
+	chunks := 0
+	sawEOF := false
+	sawErr := false
 	for time.Now().Before(deadline) {
 		_ = m.tr.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
 		n, err := m.tr.Read(buf)
 		if n > 0 {
+			totalBytes += n
 			msgs := m.session.Feed(buf[:n], true)
-			done := false
 			for _, msg := range msgs {
 				switch msg.Kind {
 				case protocol.MessageLoadChunk:
+					chunks++
 					raw.WriteString(msg.Text)
 					raw.WriteByte('\n')
-				case protocol.MessageLoadEOF, protocol.MessageLoadError:
-					done = true
+				case protocol.MessageLoadEOF:
+					sawEOF = true
+				case protocol.MessageLoadError:
+					sawErr = true
 				}
 			}
-			if done {
+			if sawEOF || sawErr {
 				break
 			}
 		}
 		if err != nil {
 			continue
 		}
+	}
+	log.Printf("load %q -> bytes=%d chunks=%d eof=%v err=%v", cmd, totalBytes, chunks, sawEOF, sawErr)
+	if sawErr {
+		return nil, fmt.Errorf("firmware returned load error for %q", cmd)
+	}
+	if !sawEOF {
+		return nil, fmt.Errorf("timed out waiting for load response for %q (bytes=%d, chunks=%d)", cmd, totalBytes, chunks)
 	}
 	var lines []string
 	for _, l := range strings.Split(raw.String(), "\n") {
