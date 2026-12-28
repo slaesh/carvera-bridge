@@ -19,6 +19,14 @@ type Transport interface {
 	Address() string
 }
 
+// BaudSwitcher is optionally implemented by serial transports that support
+// runtime baud-rate switching (e.g. Community Firmware `baud <rate>` command).
+type BaudSwitcher interface {
+	Baud() int
+	SupportsBaud(baud int) bool
+	SetBaud(baud int) error
+}
+
 // TCPTransport connects to a Carvera over WiFi TCP (default port 2222).
 type TCPTransport struct {
 	addr string

@@ -7,7 +7,10 @@ import (
 	"strings"
 )
 
-const DefaultSerialBaud = 115200
+const (
+	DefaultSerialBaud          = 115200
+	DefaultHighSpeedSerialBaud = 1500000
+)
 
 // ParseSerialAddr parses "serial:///dev/ttyCarvera?baud=115200" or "/dev/ttyCarvera".
 func ParseSerialAddr(raw string) (device string, baud int, err error) {

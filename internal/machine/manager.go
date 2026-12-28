@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"path"
 	"strconv"
 	"strings"
@@ -53,8 +54,9 @@ type Snapshot struct {
 
 // Manager coordinates exclusive access to one Carvera transport across REST, polling, and relay.
 type Manager struct {
-	tr       transport.Transport
-	safeMode bool
+	tr         transport.Transport
+	safeMode   bool
+	targetBaud int
 
 	mu        sync.Mutex
 	opMu      sync.Mutex // serializes normal commands/polls/transfers (bypassed by E-Stop!)
@@ -74,6 +76,22 @@ func NewManager(tr transport.Transport, safeMode bool) *Manager {
 		session:  protocol.NewSession(protocol.ProtoMakera),
 		owner:    OwnerBridge,
 	}
+}
+
+// SetTargetBaud configures an optional runtime baud-rate upgrade target for USB serial
+// connections running Carvera Community Firmware (>= v2.1.0). Set to 0 to disable.
+func (m *Manager) SetTargetBaud(baud int) {
+	m.mu.Lock()
+	m.targetBaud = baud
+	m.mu.Unlock()
+}
+
+// CurrentBaud returns the active serial baud rate, or 0 for non-serial transports.
+func (m *Manager) CurrentBaud() int {
+	if bs, ok := m.tr.(transport.BaudSwitcher); ok {
+		return bs.Baud()
+	}
+	return 0
 }
 
 func (m *Manager) OnStatus(fn func(Snapshot)) {
@@ -104,7 +122,88 @@ func (m *Manager) Connect(ctx context.Context) error {
 		m.fwVer = strings.TrimSpace(strings.TrimPrefix(lines[0], "version ="))
 		m.mu.Unlock()
 	}
+
+	m.mu.Lock()
+	targetBaud := m.targetBaud
+	m.mu.Unlock()
+	if targetBaud > 0 {
+		if err := m.negotiateBaudLocked(targetBaud); err != nil {
+			log.Printf("serial baud upgrade to %d skipped (%v); staying at %d", targetBaud, err, m.CurrentBaud())
+		} else if bs, ok := m.tr.(transport.BaudSwitcher); ok {
+			log.Printf("serial baud upgraded to %d", bs.Baud())
+		}
+	}
 	return nil
+}
+
+// negotiateBaudLocked upgrades a USB serial link via the Community Firmware `baud <rate>`
+// shell command, verifies communication with `?`, and reverts to the previous baud on failure.
+func (m *Manager) negotiateBaudLocked(target int) error {
+	bs, ok := m.tr.(transport.BaudSwitcher)
+	if !ok {
+		return nil
+	}
+	oldBaud := bs.Baud()
+	if oldBaud == target || target <= 0 {
+		return nil
+	}
+	if !bs.SupportsBaud(target) {
+		return fmt.Errorf("unsupported host serial baud rate: %d", target)
+	}
+
+	lines, err := m.execCommandLocked(fmt.Sprintf("baud %d", target), 1200*time.Millisecond)
+	if err != nil {
+		return fmt.Errorf("send baud command: %w", err)
+	}
+	accepted := false
+	for _, raw := range lines {
+		l := strings.ToLower(strings.TrimSpace(raw))
+		if strings.Contains(l, "error") || strings.Contains(l, "unknown") {
+			return fmt.Errorf("firmware rejected baud command: %s", strings.TrimSpace(raw))
+		}
+		if l == "ok" || strings.HasPrefix(l, "ok ") {
+			accepted = true
+		}
+	}
+	if !accepted {
+		return errors.New("firmware did not acknowledge baud command")
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if err := bs.SetBaud(target); err != nil {
+		return fmt.Errorf("host set baud %d: %w", target, err)
+	}
+	m.session.ResetParser()
+
+	if m.verifyStatusAtCurrentBaudLocked() {
+		return nil
+	}
+
+	// Best-effort revert: machine may still be at target baud.
+	_, _ = m.execCommandLocked(fmt.Sprintf("baud %d", oldBaud), 500*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	_ = bs.SetBaud(oldBaud)
+	m.session.ResetParser()
+	return fmt.Errorf("no status response at %d baud", target)
+}
+
+func (m *Manager) verifyStatusAtCurrentBaudLocked() bool {
+	if _, err := m.tr.Write(m.session.EncodeRealtime('?')); err != nil {
+		return false
+	}
+	msgs := m.readMessages(1500 * time.Millisecond)
+	for _, msg := range msgs {
+		if msg.Kind == protocol.MessageLine && strings.Contains(msg.Text, "<") && strings.Contains(msg.Text, ">") {
+			if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
+				m.mu.Lock()
+				m.status = &st
+				m.updatedAt = time.Now().UTC()
+				m.mu.Unlock()
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *Manager) Close() error {

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -26,6 +27,12 @@ func envOr(key, fallback string) string {
 
 func main() {
 	transportAddr := flag.String("transport", envOr("CARVERA_TRANSPORT", ""), "tcp://host:port or serial:///dev/ttyCarvera?baud=115200 (auto-discovers UDP 3333 if empty)")
+	serialTargetBaudStr := envOr("CARVERA_SERIAL_TARGET_BAUD", strconv.Itoa(transport.DefaultHighSpeedSerialBaud))
+	serialTargetBaudDefault, err := strconv.Atoi(serialTargetBaudStr)
+	if err != nil || serialTargetBaudDefault < 0 {
+		serialTargetBaudDefault = transport.DefaultHighSpeedSerialBaud
+	}
+	serialTargetBaud := flag.Int("serial-target-baud", serialTargetBaudDefault, "Optional runtime USB serial baud upgrade target for Community Firmware >= 2.1.0 (0 to disable)")
 	listenAddr := flag.String("listen", envOr("CARVERA_LISTEN", ":8080"), "HTTP API listen address")
 	token := flag.String("token", envOr("CARVERA_TOKEN", ""), "Bearer token for mutating API endpoints")
 	relayAddr := flag.String("relay", envOr("CARVERA_RELAY", ""), "Optional TCP relay address (e.g. :2222)")
@@ -59,10 +66,13 @@ func main() {
 		tr = transport.NewTCPTransport(addr)
 	}
 	mgr := machine.NewManager(tr, *safeMode)
+	if *serialTargetBaud > 0 {
+		mgr.SetTargetBaud(*serialTargetBaud)
+	}
 	if err := mgr.Connect(ctx); err != nil {
 		log.Printf("warning: initial connect failed (%v); will retry in background", err)
 	} else {
-		log.Printf("connected to %s (fw=%s)", addr, mgr.Snapshot().FirmwareVersion)
+		log.Printf("connected to %s (fw=%s)", mgr.TransportAddress(), mgr.Snapshot().FirmwareVersion)
 	}
 
 	// Background poll & reconnect loop

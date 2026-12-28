@@ -16,8 +16,9 @@ import (
 // SerialTransport connects to a Carvera over a USB serial port (e.g. FTDI FT232R)
 // using pure-Go Linux syscalls (zero CGO).
 type SerialTransport struct {
-	device string
-	baud   int
+	device      string
+	initialBaud int
+	baud        int
 
 	mu       sync.Mutex
 	fd       int
@@ -30,11 +31,42 @@ func NewSerialTransport(addr string) (*SerialTransport, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &SerialTransport{device: dev, baud: baud, fd: -1}, nil
+	return &SerialTransport{device: dev, initialBaud: baud, baud: baud, fd: -1}, nil
 }
 
 func (t *SerialTransport) Address() string {
-	return fmt.Sprintf("serial://%s?baud=%d", t.device, t.baud)
+	t.mu.Lock()
+	baud := t.baud
+	t.mu.Unlock()
+	return fmt.Sprintf("serial://%s?baud=%d", t.device, baud)
+}
+
+func (t *SerialTransport) Baud() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.baud
+}
+
+func (t *SerialTransport) SupportsBaud(baud int) bool {
+	_, err := baudRateConstant(baud)
+	return err == nil
+}
+
+func (t *SerialTransport) SetBaud(baud int) error {
+	speed, err := baudRateConstant(baud)
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.fd < 0 {
+		return os.ErrClosed
+	}
+	if err := configureRawTermios(t.fd, speed); err != nil {
+		return fmt.Errorf("serial set baud %d on %s: %w", baud, t.device, err)
+	}
+	t.baud = baud
+	return nil
 }
 
 func (t *SerialTransport) Open(_ context.Context) error {
@@ -46,7 +78,7 @@ func (t *SerialTransport) Open(_ context.Context) error {
 		t.fd = -1
 	}
 
-	speed, err := baudRateConstant(t.baud)
+	speed, err := baudRateConstant(t.initialBaud)
 	if err != nil {
 		return err
 	}
@@ -61,6 +93,7 @@ func (t *SerialTransport) Open(_ context.Context) error {
 		return fmt.Errorf("serial configure %s: %w", t.device, err)
 	}
 
+	t.baud = t.initialBaud
 	t.fd = fd
 	t.deadline = time.Time{}
 	return nil
@@ -222,6 +255,18 @@ func baudRateConstant(baud int) (uint32, error) {
 		return syscall.B460800, nil
 	case 921600:
 		return syscall.B921600, nil
+	case 1000000:
+		return syscall.B1000000, nil
+	case 1152000:
+		return syscall.B1152000, nil
+	case 1500000:
+		return syscall.B1500000, nil
+	case 2000000:
+		return syscall.B2000000, nil
+	case 2500000:
+		return syscall.B2500000, nil
+	case 3000000:
+		return syscall.B3000000, nil
 	default:
 		return 0, fmt.Errorf("unsupported serial baud rate: %d", baud)
 	}
