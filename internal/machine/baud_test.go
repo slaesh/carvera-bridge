@@ -93,6 +93,11 @@ func (f *fakeBaudTransport) Write(p []byte) (int, error) {
 					_, _ = fmt.Sscanf(cmd, "baud %d", &b)
 					f.switchTarget = b
 					f.queueLine("ok")
+				case "corrupted-ok":
+					var b int
+					_, _ = fmt.Sscanf(cmd, "baud %d", &b)
+					f.switchTarget = b
+					// Simulate UART baud register switching mid-TX so no valid "ok" frame arrives.
 				case "silent-after-switch":
 					var b int
 					_, _ = fmt.Sscanf(cmd, "baud %d", &b)
@@ -153,6 +158,18 @@ func TestConnectNegotiateBaudRejectStaysDefault(t *testing.T) {
 	}
 	if got := mgr.CurrentBaud(); got != 115200 {
 		t.Fatalf("expected baud 115200 after reject, got %d", got)
+	}
+}
+
+func TestConnectNegotiateBaudCorruptedOkStillUpgrades(t *testing.T) {
+	tr := newFakeBaudTransport("corrupted-ok")
+	mgr := NewManager(tr, true)
+	mgr.SetTargetBaud(1500000)
+	if err := mgr.Connect(context.Background()); err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	if got := mgr.CurrentBaud(); got != 1500000 {
+		t.Fatalf("expected baud 1500000 even without ok frame, got %d", got)
 	}
 }
 

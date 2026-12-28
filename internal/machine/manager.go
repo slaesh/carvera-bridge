@@ -138,6 +138,11 @@ func (m *Manager) Connect(ctx context.Context) error {
 
 // negotiateBaudLocked upgrades a USB serial link via the Community Firmware `baud <rate>`
 // shell command, verifies communication with `?`, and reverts to the previous baud on failure.
+//
+// Note: SimpleShell::baud_command calls set_baud_temporary() immediately after printf("ok\n"),
+// which can switch the UART baud register while "ok\n" is still in the TX FIFO and corrupt that
+// frame. Like Carvera_Controller, we therefore only abort early on an explicit error response
+// and otherwise switch to target baud and verify with `?`.
 func (m *Manager) negotiateBaudLocked(target int) error {
 	bs, ok := m.tr.(transport.BaudSwitcher)
 	if !ok {
@@ -151,25 +156,22 @@ func (m *Manager) negotiateBaudLocked(target int) error {
 		return fmt.Errorf("unsupported host serial baud rate: %d", target)
 	}
 
-	lines, err := m.execCommandLocked(fmt.Sprintf("baud %d", target), 1200*time.Millisecond)
-	if err != nil {
+	if _, err := m.tr.Write(m.session.EncodeCommand(fmt.Sprintf("baud %d", target))); err != nil {
 		return fmt.Errorf("send baud command: %w", err)
 	}
-	accepted := false
-	for _, raw := range lines {
-		l := strings.ToLower(strings.TrimSpace(raw))
+
+	// Brief window to catch explicit rejections (Stock firmware / Makera Z1) and let TX settle.
+	msgs := m.readMessages(150 * time.Millisecond)
+	for _, msg := range msgs {
+		if msg.Kind != protocol.MessageLine {
+			continue
+		}
+		l := strings.ToLower(strings.TrimSpace(msg.Text))
 		if strings.Contains(l, "error") || strings.Contains(l, "unknown") {
-			return fmt.Errorf("firmware rejected baud command: %s", strings.TrimSpace(raw))
+			return fmt.Errorf("firmware rejected baud command: %s", strings.TrimSpace(msg.Text))
 		}
-		if l == "ok" || strings.HasPrefix(l, "ok ") {
-			accepted = true
-		}
-	}
-	if !accepted {
-		return errors.New("firmware did not acknowledge baud command")
 	}
 
-	time.Sleep(50 * time.Millisecond)
 	if err := bs.SetBaud(target); err != nil {
 		return fmt.Errorf("host set baud %d: %w", target, err)
 	}
@@ -180,8 +182,8 @@ func (m *Manager) negotiateBaudLocked(target int) error {
 	}
 
 	// Best-effort revert: machine may still be at target baud.
-	_, _ = m.execCommandLocked(fmt.Sprintf("baud %d", oldBaud), 500*time.Millisecond)
-	time.Sleep(50 * time.Millisecond)
+	_, _ = m.tr.Write(m.session.EncodeCommand(fmt.Sprintf("baud %d", oldBaud)))
+	time.Sleep(150 * time.Millisecond)
 	_ = bs.SetBaud(oldBaud)
 	m.session.ResetParser()
 	return fmt.Errorf("no status response at %d baud", target)
