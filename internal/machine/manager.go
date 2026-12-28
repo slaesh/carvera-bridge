@@ -541,6 +541,7 @@ func (m *Manager) UploadGcode(name string, data []byte, skipIfSame bool) (string
 	m.owner = OwnerTransfer
 	m.mu.Unlock()
 	defer func() {
+		m.drainAndResetLocked()
 		m.mu.Lock()
 		if m.owner == OwnerTransfer {
 			m.owner = OwnerBridge
@@ -580,6 +581,7 @@ func (m *Manager) DownloadFileIfModified(rawPath, ifMatchMD5 string) ([]byte, st
 	m.owner = OwnerTransfer
 	m.mu.Unlock()
 	defer func() {
+		m.drainAndResetLocked()
 		m.mu.Lock()
 		if m.owner == OwnerTransfer {
 			m.owner = OwnerBridge
@@ -806,9 +808,42 @@ func (m *Manager) execCommandLocked(cmd string, wait time.Duration) ([]string, e
 	return lines, nil
 }
 
+// drainAndResetLocked clears any trailing XMODEM/frame bytes left on the wire after a transfer
+// and resets the protocol parser so subsequent `ls` / `md5sum` / `?` commands never stall.
+func (m *Manager) drainAndResetLocked() {
+	buf := make([]byte, 4096)
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		_ = m.tr.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		n, err := m.tr.Read(buf)
+		if n == 0 || err != nil {
+			break
+		}
+	}
+	m.session.ResetParser()
+}
+
 func (m *Manager) execLoadCommandLocked(cmd string, wait time.Duration) ([]string, error) {
+	lines, totalBytes, chunks, sawEOF, sawErr, err := m.runLoadOnceLocked(cmd, wait)
+	if err == nil {
+		return lines, nil
+	}
+	// Auto-recovery: if the firmware returned zero bytes (e.g. stale parser state right after XMODEM),
+	// flush with echo + reset decoder and retry once transparently.
+	if totalBytes == 0 && chunks == 0 && !sawEOF && !sawErr {
+		m.Logf("warn", "load %q returned 0 bytes; running echo-flush auto-recovery and retrying once", cmd)
+		m.flushOnConnectLocked(2)
+		lines, _, _, _, _, err = m.runLoadOnceLocked(cmd, wait)
+		if err == nil {
+			return lines, nil
+		}
+	}
+	return nil, err
+}
+
+func (m *Manager) runLoadOnceLocked(cmd string, wait time.Duration) ([]string, int, int, bool, bool, error) {
 	if _, err := m.tr.Write(m.session.EncodeCommand(cmd)); err != nil {
-		return nil, err
+		return nil, 0, 0, false, false, err
 	}
 	deadline := time.Now().Add(wait)
 	buf := make([]byte, 8192)
@@ -845,10 +880,10 @@ func (m *Manager) execLoadCommandLocked(cmd string, wait time.Duration) ([]strin
 	}
 	log.Printf("load %q -> bytes=%d chunks=%d eof=%v err=%v", cmd, totalBytes, chunks, sawEOF, sawErr)
 	if sawErr {
-		return nil, fmt.Errorf("firmware returned load error for %q", cmd)
+		return nil, totalBytes, chunks, sawEOF, sawErr, fmt.Errorf("firmware returned load error for %q", cmd)
 	}
 	if !sawEOF {
-		return nil, fmt.Errorf("timed out waiting for load response for %q (bytes=%d, chunks=%d)", cmd, totalBytes, chunks)
+		return nil, totalBytes, chunks, sawEOF, sawErr, fmt.Errorf("timed out waiting for load response for %q (bytes=%d, chunks=%d)", cmd, totalBytes, chunks)
 	}
 	var lines []string
 	for _, l := range strings.Split(raw.String(), "\n") {
@@ -856,7 +891,7 @@ func (m *Manager) execLoadCommandLocked(cmd string, wait time.Duration) ([]strin
 			lines = append(lines, strings.TrimSpace(l))
 		}
 	}
-	return lines, nil
+	return lines, totalBytes, chunks, sawEOF, sawErr, nil
 }
 
 func (m *Manager) readMessages(wait time.Duration) []protocol.ParsedMessage {
