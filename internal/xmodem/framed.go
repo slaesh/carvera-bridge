@@ -14,8 +14,9 @@ import (
 )
 
 const (
-	// Safe chunk size for serial & TCP Makera framed transfers (Player.cpp supports up to 8192).
-	defaultUploadChunkSize = 1024
+	// Safe chunk size for serial & TCP Makera framed transfers (Player.cpp accepts up to 8192).
+	// Using 512 avoids overwhelming non-DMA UART2 RX buffers during the initial upload.
+	defaultUploadChunkSize = 512
 )
 
 var (
@@ -158,16 +159,22 @@ func SendFramed(rw IO, data []byte, onProgress func(sent, total int)) (string, e
 
 		var resp protocol.Frame
 		var sendErr error
-		for retry := 0; retry < 8; retry++ {
+		for retry := 0; retry < 12; retry++ {
 			if _, sendErr = rw.Write(protocol.BuildFrame(protocol.PTypeFileData, payload)); sendErr != nil {
 				return "", sendErr
 			}
 			resp, sendErr = fr.next(8 * time.Second)
-			if sendErr == nil {
-				break
+			if sendErr != nil {
+				continue
 			}
+			if resp.Type == protocol.PTypeFileRetry {
+				sendErr = errors.New("firmware requested retry (0xB6)")
+				continue
+			}
+			break
 		}
 		if sendErr != nil {
+			_, _ = rw.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
 			return "", fmt.Errorf("xmodem send seq %d/%d failed: %w", expectedSeq, totalPackets, sendErr)
 		}
 		if resp.Type == protocol.PTypeFileCan {
@@ -191,6 +198,7 @@ func SendFramed(rw IO, data []byte, onProgress func(sent, total int)) (string, e
 			expectedSeq = nextSeq
 			continue
 		}
+		_, _ = rw.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
 		return "", fmt.Errorf("unexpected response 0x%02X during upload seq %d", resp.Type, expectedSeq)
 	}
 }
