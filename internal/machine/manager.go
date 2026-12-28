@@ -58,10 +58,11 @@ type Manager struct {
 	safeMode   bool
 	targetBaud int
 
-	mu        sync.Mutex
-	opMu      sync.Mutex // serializes normal commands/polls/transfers (bypassed by E-Stop!)
-	session   *protocol.Session
-	connected bool
+	mu           sync.Mutex
+	opMu         sync.Mutex // serializes normal commands/polls/transfers (bypassed by E-Stop!)
+	session      *protocol.Session
+	relaySession *protocol.Session // passive read-only decoder used during relay sessions
+	connected    bool
 	owner     Owner
 	fwVer     string
 	status    *protocol.MachineStatus
@@ -71,10 +72,11 @@ type Manager struct {
 
 func NewManager(tr transport.Transport, safeMode bool) *Manager {
 	return &Manager{
-		tr:       tr,
-		safeMode: safeMode,
-		session:  protocol.NewSession(protocol.ProtoMakera),
-		owner:    OwnerBridge,
+		tr:           tr,
+		safeMode:     safeMode,
+		session:      protocol.NewSession(protocol.ProtoMakera),
+		relaySession: protocol.NewSession(protocol.ProtoMakera),
+		owner:        OwnerBridge,
 	}
 }
 
@@ -560,6 +562,32 @@ func (m *Manager) CreateBackupZip() ([]byte, error) {
 	return out.Bytes(), nil
 }
 
+// ObserveRelayBytes passively decodes bytes sent from the Carvera to a TCP :2222
+// relay client so SSE /api/v1/events keeps pushing live telemetry while the controller owns the port.
+func (m *Manager) ObserveRelayBytes(data []byte) {
+	m.mu.Lock()
+	if m.relaySession == nil {
+		m.relaySession = protocol.NewSession(m.session.Name())
+	}
+	msgs := m.relaySession.Feed(data, true)
+	m.mu.Unlock()
+
+	for _, msg := range msgs {
+		if msg.Kind == protocol.MessageLine && strings.Contains(msg.Text, "<") && strings.Contains(msg.Text, ">") {
+			if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
+				m.mu.Lock()
+				m.status = &st
+				m.updatedAt = time.Now().UTC()
+				cb := m.onStatus
+				m.mu.Unlock()
+				if cb != nil {
+					cb(m.Snapshot())
+				}
+			}
+		}
+	}
+}
+
 // AcquireForRelay grants exclusive transport access to a TCP :2222 controller client.
 func (m *Manager) AcquireForRelay() (transport.Transport, func(), error) {
 	m.mu.Lock()
@@ -571,6 +599,7 @@ func (m *Manager) AcquireForRelay() (transport.Transport, func(), error) {
 		return nil, nil, ErrBusyRelay
 	}
 	m.owner = OwnerRelay
+	m.relaySession = protocol.NewSession(m.session.Name())
 	release := func() {
 		m.mu.Lock()
 		if m.owner == OwnerRelay {

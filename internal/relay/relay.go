@@ -117,6 +117,7 @@ func (s *Server) handleClient(conn net.Conn) {
 			n, rerr := tr.Read(buf)
 			if n > 0 {
 				rxBytes.Add(int64(n))
+				s.mgr.ObserveRelayBytes(buf[:n])
 				if _, werr := conn.Write(buf[:n]); werr != nil {
 					done <- fmt.Sprintf("serial->client write err=%v", werr)
 					return
