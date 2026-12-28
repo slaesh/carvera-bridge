@@ -541,14 +541,16 @@ func (m *Manager) CreateBackupZip() ([]byte, error) {
 	if err := addEntry("sd_listing.txt", []byte(listing.String())); err != nil {
 		return nil, err
 	}
-	for _, fname := range []string{"config.txt", "config.default", "config-override", "cartesian.grid", "FIRMWARE.CUR"} {
+	for _, fname := range []string{"config.txt", "config.default", "config-override", "cartesian.grid", "FIRMWARE.CUR", "firmware.bin"} {
 		if !present[fname] {
 			continue
 		}
 		data, err := m.DownloadFile("/sd/" + fname)
 		if err != nil {
+			log.Printf("backup download /sd/%s failed: %v", fname, err)
 			continue
 		}
+		log.Printf("backup downloaded /sd/%s (%d bytes)", fname, len(data))
 		if err := addEntry(fname, data); err != nil {
 			return nil, err
 		}

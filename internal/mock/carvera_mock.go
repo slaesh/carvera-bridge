@@ -2,6 +2,7 @@ package mock
 
 import (
 	"crypto/md5"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -94,6 +95,9 @@ func (s *CarveraServer) handleConn(c net.Conn) {
 	buf := make([]byte, 8192)
 	var uploadPath string
 	var uploadBuf []byte
+	var uploadTotalPkts uint32
+	var downloadPath string
+	const mockBufSz = 1024
 
 	for {
 		n, err := c.Read(buf)
@@ -137,43 +141,88 @@ func (s *CarveraServer) handleConn(c net.Conn) {
 				if strings.HasPrefix(cmd, "upload ") {
 					uploadPath = unescapePath(strings.TrimPrefix(cmd, "upload "))
 					uploadBuf = uploadBuf[:0]
+					downloadPath = ""
 				} else if strings.HasPrefix(cmd, "download ") {
 					p := unescapePath(strings.TrimPrefix(cmd, "download "))
 					s.mu.Lock()
-					data, ok := s.files[p]
+					_, ok := s.files[p]
 					s.mu.Unlock()
 					if !ok {
 						_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
+						downloadPath = ""
 						continue
 					}
-					sum := md5.Sum(data)
-					_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileMD5, []byte(hex.EncodeToString(sum[:]))))
-					for i := 0; i < len(data); i += 8192 {
-						end := i + 8192
-						if end > len(data) {
-							end = len(data)
-						}
-						_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileData, data[i:end]))
-					}
-					_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileEnd, []byte{0x04}))
+					downloadPath = p
+					uploadPath = ""
 				}
 
 			case protocol.PTypeFileMD5:
-				_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileData, []byte{0x06}))
+				if uploadPath != "" {
+					_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileView, nil))
+				} else if downloadPath != "" {
+					s.mu.Lock()
+					data := s.files[downloadPath]
+					s.mu.Unlock()
+					sum := md5.Sum(data)
+					_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileMD5, []byte(hex.EncodeToString(sum[:]))))
+				}
+
+			case protocol.PTypeFileView:
+				if uploadPath != "" && len(f.Payload) >= 6 {
+					uploadTotalPkts = binary.BigEndian.Uint32(f.Payload[0:4])
+					var req [4]byte
+					binary.BigEndian.PutUint32(req[0:4], 1)
+					_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileData, req[:]))
+				} else if downloadPath != "" {
+					s.mu.Lock()
+					data := s.files[downloadPath]
+					s.mu.Unlock()
+					pkts := uint32((len(data) + mockBufSz - 1) / mockBufSz)
+					if pkts == 0 {
+						pkts = 1
+					}
+					var view [6]byte
+					binary.BigEndian.PutUint32(view[0:4], pkts)
+					binary.BigEndian.PutUint16(view[4:6], mockBufSz)
+					_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileView, view[:]))
+				}
 
 			case protocol.PTypeFileData:
-				if uploadPath != "" && len(f.Payload) > 1 {
-					uploadBuf = append(uploadBuf, f.Payload[1:]...)
-					_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileData, []byte{0x06}))
+				if uploadPath != "" && len(f.Payload) >= 4 {
+					seq := binary.BigEndian.Uint32(f.Payload[0:4])
+					uploadBuf = append(uploadBuf, f.Payload[4:]...)
+					if seq < uploadTotalPkts {
+						var req [4]byte
+						binary.BigEndian.PutUint32(req[0:4], seq+1)
+						_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileData, req[:]))
+					} else {
+						s.SetFile(uploadPath, uploadBuf)
+						uploadPath = ""
+						uploadBuf = nil
+						_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileEnd, nil))
+					}
+				} else if downloadPath != "" && len(f.Payload) >= 4 {
+					seq := binary.BigEndian.Uint32(f.Payload[0:4])
+					s.mu.Lock()
+					data := s.files[downloadPath]
+					s.mu.Unlock()
+					start := int(seq-1) * mockBufSz
+					end := start + mockBufSz
+					if start > len(data) {
+						start = len(data)
+					}
+					if end > len(data) {
+						end = len(data)
+					}
+					out := make([]byte, 4+(end-start))
+					binary.BigEndian.PutUint32(out[0:4], seq)
+					copy(out[4:], data[start:end])
+					_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileData, out))
 				}
 
 			case protocol.PTypeFileEnd:
-				if uploadPath != "" {
-					s.SetFile(uploadPath, uploadBuf)
-					uploadPath = ""
-					uploadBuf = nil
-				}
-				_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileEnd, []byte{0x06}))
+				downloadPath = ""
+				_, _ = c.Write(protocol.BuildFrame(protocol.PTypeFileEnd, nil))
 			}
 		}
 	}
