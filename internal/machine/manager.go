@@ -595,6 +595,18 @@ func (m *Manager) DownloadFileIfModified(rawPath, ifMatchMD5 string) ([]byte, st
 	var buf bytes.Buffer
 	_, md5Hex, err := xmodem.RecvFramedIfModified(m.tr, &buf, ifMatchMD5, nil)
 	if err != nil {
+		// Carvera firmware transparently serves `/sd/gcodes/.lz/<file>` (QuickLZ 1.5.0 Level 3)
+		// while reporting the MD5 of the uncompressed `.nc` file — decompress and re-verify MD5!
+		if errors.Is(err, xmodem.ErrMD5Invalid) && buf.Len() > 0 {
+			if dec, derr := xmodem.DecompressCarveraLZ(buf.Bytes()); derr == nil {
+				sum := md5.Sum(dec)
+				decMD5 := hex.EncodeToString(sum[:])
+				if strings.Contains(err.Error(), "expected="+decMD5) {
+					m.Logf("info", "decompressed Carvera .lz %s (%d -> %d bytes, md5=%s)", clean, buf.Len(), len(dec), decMD5)
+					return dec, decMD5, nil
+				}
+			}
+		}
 		return nil, md5Hex, err
 	}
 	return buf.Bytes(), md5Hex, nil
