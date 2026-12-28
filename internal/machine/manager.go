@@ -548,12 +548,14 @@ func (m *Manager) CreateBackupZip() ([]byte, error) {
 		data, err := m.DownloadFile("/sd/" + fname)
 		if err != nil {
 			log.Printf("backup download /sd/%s failed: %v", fname, err)
+			time.Sleep(1200 * time.Millisecond)
 			continue
 		}
 		log.Printf("backup downloaded /sd/%s (%d bytes)", fname, len(data))
 		if err := addEntry(fname, data); err != nil {
 			return nil, err
 		}
+		time.Sleep(300 * time.Millisecond)
 	}
 	if err := addEntry("SHA256SUMS", []byte(strings.Join(sums, "\n")+"\n")); err != nil {
 		return nil, err

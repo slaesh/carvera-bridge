@@ -91,19 +91,27 @@ func SendFramed(rw IO, data []byte, onProgress func(sent, total int)) (string, e
 
 	fr := newFrameReader(rw)
 
-	// Step 1: Send 32-byte ASCII hex MD5
-	if _, err := rw.Write(protocol.BuildFrame(protocol.PTypeFileMD5, []byte(md5Hex))); err != nil {
-		return "", err
-	}
-	f, err := fr.next(8 * time.Second)
-	if err != nil {
-		return "", fmt.Errorf("await PTYPE_FILE_VIEW: %w", err)
-	}
-	if f.Type == protocol.PTypeFileCan {
-		return "", ErrCanceled
-	}
-	if f.Type != protocol.PTypeFileView {
-		return "", fmt.Errorf("expected PTYPE_FILE_VIEW (0xB2), got 0x%02X", f.Type)
+	// Step 1: Wait for PTYPE_FILE_VIEW (skip duplicate/proactive PTYPE_FILE_MD5 frames)
+	var f protocol.Frame
+	viewDeadline := time.Now().Add(8 * time.Second)
+	for {
+		if _, err := rw.Write(protocol.BuildFrame(protocol.PTypeFileMD5, []byte(md5Hex))); err != nil {
+			return "", err
+		}
+		var err error
+		f, err = fr.next(3 * time.Second)
+		if err != nil {
+			if time.Now().After(viewDeadline) {
+				return "", fmt.Errorf("await PTYPE_FILE_VIEW: %w", err)
+			}
+			continue
+		}
+		if f.Type == protocol.PTypeFileCan {
+			return "", ErrCanceled
+		}
+		if f.Type == protocol.PTypeFileView {
+			break
+		}
 	}
 
 	// Step 3: Send packet count & packet size
@@ -121,6 +129,7 @@ func SendFramed(rw IO, data []byte, onProgress func(sent, total int)) (string, e
 	}
 
 	// Step 4: Firmware requests seq = 1
+	var err error
 	f, err = fr.next(8 * time.Second)
 	if err != nil {
 		return "", fmt.Errorf("await initial PTYPE_FILE_DATA seq: %w", err)
@@ -218,18 +227,32 @@ func RecvFramed(rw IO, dst io.Writer, onProgress func(received int)) (int, strin
 		}
 	}
 
-	// Step 2: Request totalPackets & packetSize
+	// Step 2: Request totalPackets & packetSize (skip any extra PTYPE_FILE_MD5 frames)
 	if _, err := rw.Write(protocol.BuildFrame(protocol.PTypeFileView, nil)); err != nil {
 		return 0, "", err
 	}
-	viewFrame, err := fr.next(8 * time.Second)
-	if err != nil {
-		return 0, "", fmt.Errorf("await PTYPE_FILE_VIEW: %w", err)
-	}
-	if viewFrame.Type == protocol.PTypeFileCan {
-		return 0, "", ErrCanceled
-	}
-	if viewFrame.Type != protocol.PTypeFileView || len(viewFrame.Payload) < 6 {
+	var viewFrame protocol.Frame
+	viewDeadline := time.Now().Add(10 * time.Second)
+	for {
+		var err error
+		viewFrame, err = fr.next(3 * time.Second)
+		if err != nil {
+			if time.Now().After(viewDeadline) {
+				_, _ = rw.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
+				return 0, "", fmt.Errorf("await PTYPE_FILE_VIEW: %w", err)
+			}
+			continue
+		}
+		if viewFrame.Type == protocol.PTypeFileCan {
+			return 0, "", ErrCanceled
+		}
+		if viewFrame.Type == protocol.PTypeFileMD5 {
+			continue
+		}
+		if viewFrame.Type == protocol.PTypeFileView && len(viewFrame.Payload) >= 6 {
+			break
+		}
+		_, _ = rw.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
 		return 0, "", fmt.Errorf("expected PTYPE_FILE_VIEW (6B), got 0x%02X len=%d", viewFrame.Type, len(viewFrame.Payload))
 	}
 	totalPackets := binary.BigEndian.Uint32(viewFrame.Payload[0:4])
@@ -265,6 +288,7 @@ func RecvFramed(rw IO, dst io.Writer, onProgress func(received int)) (int, strin
 			recvErr = fmt.Errorf("unexpected response 0x%02X for seq %d", resp.Type, seq)
 		}
 		if recvErr != nil {
+			_, _ = rw.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
 			return received, "", fmt.Errorf("download seq %d/%d failed: %w", seq, totalPackets, recvErr)
 		}
 		chunk := resp.Payload[4:]
