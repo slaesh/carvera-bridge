@@ -113,17 +113,35 @@ func TestExplicitAllowOriginHeader(t *testing.T) {
 
 	srv := api.NewServer(mgr, api.Config{
 		Token:       "tok",
-		AllowOrigin: "https://example.local",
+		AllowOrigin: "https://example.local, http://localhost:5173",
 	})
 	hs := httptest.NewServer(srv)
 	defer hs.Close()
 
-	res, err := http.Get(hs.URL + "/health")
+	// Matching origin is echoed with Vary: Origin.
+	req, _ := http.NewRequest(http.MethodGet, hs.URL+"/health", nil)
+	req.Header.Set("Origin", "http://localhost:5173")
+	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("health: %v", err)
 	}
 	_ = res.Body.Close()
-	if got := res.Header.Get("Access-Control-Allow-Origin"); got != "https://example.local" {
+	if got := res.Header.Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
 		t.Fatalf("expected explicit ACAO header, got %q", got)
+	}
+	if got := res.Header.Get("Vary"); got != "Origin" {
+		t.Fatalf("expected Vary: Origin, got %q", got)
+	}
+
+	// Non-matching origin receives no ACAO header.
+	req, _ = http.NewRequest(http.MethodGet, hs.URL+"/health", nil)
+	req.Header.Set("Origin", "https://evil.example")
+	res, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("health evil origin: %v", err)
+	}
+	_ = res.Body.Close()
+	if got := res.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("expected empty ACAO for untrusted origin, got %q", got)
 	}
 }

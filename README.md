@@ -87,7 +87,7 @@ Every flag can also be passed via environment variable:
 | `CARVERA_LISTEN` | `-listen` | `:8080` | HTTP API listen address |
 | `CARVERA_TOKEN` | `-token` | `""` | **Required** Bearer token unless listening on loopback or `-allow-insecure` is set |
 | `CARVERA_ALLOW_INSECURE` | `-allow-insecure` | `false` | Allow starting without `CARVERA_TOKEN` on non-loopback addresses (not recommended) |
-| `CARVERA_ALLOW_ORIGIN` | `-allow-origin` | `""` | Optional CORS `Access-Control-Allow-Origin` value (empty = no CORS headers / same-origin) |
+| `CARVERA_ALLOW_ORIGIN` | `-allow-origin` | `""` | Optional comma-separated CORS `Access-Control-Allow-Origin` allowlist (e.g. `http://localhost:5173,http://carvera-bridge`; empty disables CORS headers) |
 | `CARVERA_RELAY` | `-relay` | `""` | Optional TCP controller relay listen address (e.g. `:2222`). Disabled by default. |
 | `CARVERA_ADVERTISE_IP` | `-advertise-ip` | `""` | Host IP announced on the UDP `:3333` discovery beacon (required to enable beacon) |
 | `CARVERA_NAME` | `-name` | `Carvera_Bridge` | Machine name reported by `/api/v1/info` and the UDP beacon |

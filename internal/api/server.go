@@ -76,9 +76,31 @@ func (r *statusRecorder) Flush() {
 	}
 }
 
+func (s *Server) matchAllowOrigin(origin string) string {
+	cfg := strings.TrimSpace(s.cfg.AllowOrigin)
+	if cfg == "" {
+		return ""
+	}
+	if cfg == "*" {
+		return "*"
+	}
+	if origin == "" {
+		return ""
+	}
+	for _, entry := range strings.Split(cfg, ",") {
+		if strings.TrimSpace(entry) == origin {
+			return origin
+		}
+	}
+	return ""
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.AllowOrigin != "" {
-		w.Header().Set("Access-Control-Allow-Origin", s.cfg.AllowOrigin)
+	if allow := s.matchAllowOrigin(r.Header.Get("Origin")); allow != "" {
+		w.Header().Set("Access-Control-Allow-Origin", allow)
+		if allow != "*" {
+			w.Header().Add("Vary", "Origin")
+		}
 		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 	}
