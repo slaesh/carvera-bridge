@@ -865,6 +865,36 @@ components:
           $ref: "#/components/schemas/CutterCompStatus"
         parserState:
           $ref: "#/components/schemas/ParserState"
+        diagnose:
+          $ref: "#/components/schemas/DiagnoseState"
+
+    DiagnoseState:
+      type: object
+      properties:
+        spindleOn: { type: boolean }
+        spindleLevel: { type: integer }
+        laserOn: { type: boolean }
+        laserLevel: { type: integer }
+        spindleFanOn: { type: boolean }
+        spindleFanLevel: { type: integer }
+        vacuumOn: { type: boolean }
+        vacuumLevel: { type: integer }
+        lightOn: { type: boolean }
+        toolSensorPowerOn: { type: boolean }
+        airOn: { type: boolean }
+        wirelessProbeCharge: { type: boolean }
+        endstopXMin: { type: boolean }
+        endstopXMax: { type: boolean }
+        endstopYMin: { type: boolean }
+        endstopYMax: { type: boolean }
+        endstopZMax: { type: boolean }
+        coverOpen: { type: boolean }
+        probeTriggered: { type: boolean }
+        calibrateTriggered: { type: boolean }
+        atcHome: { type: boolean }
+        toolSensorTriggered: { type: boolean }
+        eStopTriggered: { type: boolean }
+        rssi: { type: integer }
 
     StatusEvent:
       type: object

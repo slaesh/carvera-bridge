@@ -75,6 +75,7 @@ type Manager struct {
 	fwVer                 string
 	status                *protocol.MachineStatus
 	parserState           *protocol.ParserState
+	diagnoseState         *protocol.DiagnoseState
 	idlePollCounter       int
 	consecutivePollMisses int
 	updatedAt             time.Time
@@ -207,6 +208,7 @@ func (m *Manager) Connect(ctx context.Context) error {
 		m.fwVer = strings.TrimSpace(strings.TrimPrefix(lines[0], "version ="))
 		m.mu.Unlock()
 	}
+	m.pollDiagnoseLocked()
 
 	m.mu.Lock()
 	targetBaud := m.targetBaud
@@ -381,6 +383,10 @@ func (m *Manager) PollStatus() error {
 					ps := *m.parserState
 					st.ParserState = &ps
 				}
+				if m.diagnoseState != nil {
+					ds := *m.diagnoseState
+					st.Diagnose = &ds
+				}
 				m.status = &st
 				m.updatedAt = time.Now().UTC()
 				m.consecutivePollMisses = 0
@@ -451,6 +457,7 @@ func (m *Manager) PollStatus() error {
 						}
 					}
 				}
+				m.pollDiagnoseLocked()
 			}
 		}
 	}
@@ -505,6 +512,39 @@ func (m *Manager) SendRealtime(ch byte) error {
 	return err
 }
 
+func isPeripheralToggleCmd(cmd string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(cmd))
+	for _, code := range []string{"M821", "M822", "M7", "M9", "M801", "M802", "M811", "M812", "M331", "M332", "M321", "M322", "M323"} {
+		if upper == code || strings.HasPrefix(upper, code+" ") || strings.HasPrefix(upper, code+"S") {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) pollDiagnoseLocked() {
+	lines, err := m.execCommandLocked("diagnose", 600*time.Millisecond)
+	if err != nil {
+		return
+	}
+	for _, l := range lines {
+		if ds, derr := protocol.ParseDiagnoseReport(l); derr == nil {
+			m.mu.Lock()
+			m.diagnoseState = &ds
+			if m.status != nil {
+				cp := ds
+				m.status.Diagnose = &cp
+			}
+			cb := m.onStatus
+			m.mu.Unlock()
+			if cb != nil {
+				cb(m.Snapshot())
+			}
+			return
+		}
+	}
+}
+
 func (m *Manager) SendMDI(cmd string) ([]string, error) {
 	if err := ValidateMDICommand(cmd, m.safeMode); err != nil {
 		return nil, err
@@ -514,7 +554,11 @@ func (m *Manager) SendMDI(cmd string) ([]string, error) {
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	return m.execCommandLocked(cmd, 1500*time.Millisecond)
+	lines, err := m.execCommandLocked(cmd, 1500*time.Millisecond)
+	if err == nil && isPeripheralToggleCmd(cmd) {
+		m.pollDiagnoseLocked()
+	}
+	return lines, err
 }
 
 func (m *Manager) ListFiles(dir string) ([]FileEntry, string, error) {

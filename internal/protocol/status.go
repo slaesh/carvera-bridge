@@ -75,6 +75,7 @@ type MachineStatus struct {
 	HaltReason        *int              `json:"haltReason,omitempty"`
 	CutterComp        *CutterCompStatus `json:"cutterComp,omitempty"`
 	ParserState       *ParserState      `json:"parserState,omitempty"`
+	Diagnose          *DiagnoseState    `json:"diagnose,omitempty"`
 }
 
 // ParseStatusLine parses `<Idle|MPos:...|WPos:...|F:...|S:...|T:...|L:...|P:...|CC:...>`
