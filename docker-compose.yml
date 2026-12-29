@@ -1,0 +1,29 @@
+services:
+  carvera-bridge:
+    image: ghcr.io/slaesh/carvera-bridge:latest
+    # To build locally instead of pulling from GHCR:
+    # build: .
+    container_name: carvera-bridge
+    restart: unless-stopped
+    network_mode: host
+    # Pass your USB serial device (check host path or configure a udev symlink):
+    # devices:
+    #   - /dev/ttyACM0:/dev/ttyCarvera
+    volumes:
+      - carvera-bridge-data:/data
+    environment:
+      # Leave empty to auto-discover on UDP 3333, or set serial:///dev/ttyCarvera?baud=115200
+      CARVERA_TRANSPORT: ""
+      CARVERA_LISTEN: ":8080"
+      # REQUIRED for non-loopback listen addresses. Generate with: openssl rand -hex 24
+      CARVERA_TOKEN: "${CARVERA_TOKEN:?Set CARVERA_TOKEN in your environment or .env file}"
+      # Optional unauthenticated TCP controller relay (enable only on a trusted LAN):
+      # CARVERA_RELAY: ":2222"
+      # CARVERA_ADVERTISE_IP: "192.0.2.10"
+      CARVERA_NAME: "Carvera_Bridge"
+      CARVERA_SAFE_MODE: "true"
+      CARVERA_BACKUP_DIR: "/data/backups"
+      CARVERA_SETTINGS_FILE: "/data/settings.json"
+
+volumes:
+  carvera-bridge-data:

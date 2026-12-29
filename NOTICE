@@ -1,0 +1,28 @@
+THIRD-PARTY NOTICES AND CREDITS
+===============================
+
+carvera-bridge is licensed under the GNU General Public License v3.0 or later
+(GPL-3.0-or-later). See the LICENSE file for the full text.
+
+Go dependencies
+---------------
+This project has zero third-party Go runtime dependencies (standard library only).
+
+Third-party algorithms & protocol references
+--------------------------------------------
+1. QuickLZ 1.5.0 Level 3 decompressor (`internal/xmodem/quicklz.go`)
+   Ported from QuickLZ 1.5.0, Copyright (C) 2006-2011 Lasse Mikkel Reinhold,
+   licensed under the GNU General Public License (version 1, 2, or 3).
+   Adapted to decode the framed container format used by Makera Carvera firmware.
+
+2. Carvera / Smoothieware protocol details
+   Framing, CRC-16/CCITT, path escaping, status parsing, and framed XMODEM
+   handshake invariants were verified against:
+   - Carvera Community Firmware (Smoothieware, GPL-3.0)
+   - Carvera Controller (GPL-2.0)
+
+Trademarks
+----------
+"Makera" and "Carvera" are trademarks of their respective owners.
+This project is an independent community tool and is not affiliated with,
+endorsed by, or sponsored by Makera.
