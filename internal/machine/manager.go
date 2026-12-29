@@ -73,6 +73,7 @@ type Manager struct {
 	connected             bool
 	owner                 Owner
 	fwVer                 string
+	cachedAnchors         *AnchorsInfo
 	status                *protocol.MachineStatus
 	parserState           *protocol.ParserState
 	diagnoseState         *protocol.DiagnoseState
@@ -819,11 +820,19 @@ type AnchorPoint struct {
 	Y float64 `json:"y"`
 }
 
-// AnchorsInfo contains the firmware-calibrated anchor coordinates (read-only).
+// AnchorPoint3D holds a 3D machine coordinate/offset in millimeters.
+type AnchorPoint3D struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	Z float64 `json:"z"`
+}
+
+// AnchorsInfo contains the firmware-calibrated anchor coordinates and laser offset (read-only).
 type AnchorsInfo struct {
-	Anchor1       AnchorPoint `json:"anchor1"`
-	Anchor2       AnchorPoint `json:"anchor2"`
-	Anchor2Offset AnchorPoint `json:"anchor2Offset"`
+	Anchor1       AnchorPoint   `json:"anchor1"`
+	Anchor2       AnchorPoint   `json:"anchor2"`
+	Anchor2Offset AnchorPoint   `json:"anchor2Offset"`
+	LaserOffset   AnchorPoint3D `json:"laserOffset"`
 }
 
 // parseConfigFloat extracts the numeric value from a Smoothieware `config-get` reply:
@@ -843,9 +852,18 @@ func parseConfigFloat(lines []string) (float64, bool) {
 	return 0, false
 }
 
-// GetAnchors reads the effective anchor coordinates from Smoothieware's config cache
-// (read-only, never modifies machine state).
+// GetAnchors reads the effective anchor coordinates and laser offset from Smoothieware's
+// config cache (read-only, never modifies machine state). Successfully read values are
+// cached in memory so GET /api/v1/anchors keeps working while a job is running.
 func (m *Manager) GetAnchors() (AnchorsInfo, error) {
+	m.mu.Lock()
+	if m.cachedAnchors != nil {
+		cp := *m.cachedAnchors
+		m.mu.Unlock()
+		return cp, nil
+	}
+	m.mu.Unlock()
+
 	if err := m.checkWritable(); err != nil {
 		return AnchorsInfo{}, err
 	}
@@ -880,12 +898,28 @@ func (m *Manager) GetAnchors() (AnchorsInfo, error) {
 	if v, ok, err := readKey("coordinate.anchor2_offset_y"); err == nil && ok {
 		offY = v
 	}
+	// Defaults match Carvera config.default (laser_module_offset_x/y/z)
+	lOff := AnchorPoint3D{X: -37.3, Y: 4.8, Z: -45.0}
+	if v, ok, err := readKey("laser_module_offset_x"); err == nil && ok {
+		lOff.X = v
+	}
+	if v, ok, err := readKey("laser_module_offset_y"); err == nil && ok {
+		lOff.Y = v
+	}
+	if v, ok, err := readKey("laser_module_offset_z"); err == nil && ok {
+		lOff.Z = v
+	}
 
-	return AnchorsInfo{
+	info := AnchorsInfo{
 		Anchor1:       AnchorPoint{X: a1x, Y: a1y},
 		Anchor2Offset: AnchorPoint{X: offX, Y: offY},
 		Anchor2:       AnchorPoint{X: a1x + offX, Y: a1y + offY},
-	}, nil
+		LaserOffset:   lOff,
+	}
+	m.mu.Lock()
+	m.cachedAnchors = &info
+	m.mu.Unlock()
+	return info, nil
 }
 
 // MakeDir creates a subdirectory strictly under /sd/gcodes/ using Smoothieware's `mkdir`.

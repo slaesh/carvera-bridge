@@ -181,6 +181,11 @@ func (s *Server) handleGetAnchors(w http.ResponseWriter, _ *http.Request) {
 			X: anchors.Anchor2Offset.X,
 			Y: anchors.Anchor2Offset.Y,
 		},
+		LaserOffset: &generated.AnchorPoint3D{
+			X: anchors.LaserOffset.X,
+			Y: anchors.LaserOffset.Y,
+			Z: anchors.LaserOffset.Z,
+		},
 	})
 }
 

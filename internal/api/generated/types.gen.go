@@ -66,11 +66,19 @@ type AnchorPoint struct {
 	Y float64 `json:"y"`
 }
 
+// AnchorPoint3D defines model for AnchorPoint3D.
+type AnchorPoint3D struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	Z float64 `json:"z"`
+}
+
 // AnchorsResponse defines model for AnchorsResponse.
 type AnchorsResponse struct {
-	Anchor1       AnchorPoint `json:"anchor1"`
-	Anchor2       AnchorPoint `json:"anchor2"`
-	Anchor2Offset AnchorPoint `json:"anchor2Offset"`
+	Anchor1       AnchorPoint    `json:"anchor1"`
+	Anchor2       AnchorPoint    `json:"anchor2"`
+	Anchor2Offset AnchorPoint    `json:"anchor2Offset"`
+	LaserOffset   *AnchorPoint3D `json:"laserOffset,omitempty"`
 }
 
 // BackupJob defines model for BackupJob.

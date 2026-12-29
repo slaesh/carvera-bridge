@@ -1171,6 +1171,20 @@ components:
           type: number
           format: double
 
+    AnchorPoint3D:
+      type: object
+      required: [x, y, z]
+      properties:
+        x:
+          type: number
+          format: double
+        y:
+          type: number
+          format: double
+        z:
+          type: number
+          format: double
+
     AnchorsResponse:
       type: object
       required: [anchor1, anchor2, anchor2Offset]
@@ -1181,3 +1195,5 @@ components:
           $ref: "#/components/schemas/AnchorPoint"
         anchor2Offset:
           $ref: "#/components/schemas/AnchorPoint"
+        laserOffset:
+          $ref: "#/components/schemas/AnchorPoint3D"
