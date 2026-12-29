@@ -32,6 +32,7 @@ type Server struct {
 	mgr     *machine.Manager
 	cfg     Config
 	backups *machine.BackupStore
+	uploads *uploadManager
 	mux     *http.ServeMux
 }
 
@@ -49,6 +50,7 @@ func NewServer(mgr *machine.Manager, cfg Config) *Server {
 		mgr:     mgr,
 		cfg:     cfg,
 		backups: machine.NewBackupStore(cfg.BackupDir),
+		uploads: newUploadManager(),
 		mux:     http.NewServeMux(),
 	}
 	s.routes()
@@ -94,6 +96,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /api/v1/files", s.withAuth(s.handleDeleteFile))
 	s.mux.HandleFunc("POST /api/v1/files/mkdir", s.withAuth(s.handleMakeDir))
 	s.mux.HandleFunc("POST /api/v1/files/upload", s.withAuth(s.handleUpload))
+	s.mux.HandleFunc("GET /api/v1/files/uploads/{id}", s.withAuth(s.handleGetUpload))
 	s.mux.HandleFunc("GET /api/v1/files/download", s.withAuth(s.handleDownload))
 	s.mux.HandleFunc("POST /api/v1/backup", s.withAuth(s.handleBackup))
 	s.mux.HandleFunc("GET /api/v1/backups", s.withAuth(s.handleListBackups))
@@ -235,9 +238,58 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	skip := r.URL.Query().Get("skipIfSame") != "false"
+	isAsync := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("async")), "true") ||
+		strings.TrimSpace(r.URL.Query().Get("async")) == "1"
 	data, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if isAsync {
+		target := "/sd/gcodes/" + strings.TrimLeft(name, "/")
+		job := s.uploads.Create(target, int64(len(data)))
+		go func(jobID string, fileName string, payload []byte, skipSame bool) {
+			s.uploads.Update(jobID, func(j *generated.UploadJob) {
+				j.State = generated.UploadJobStatusRunning
+			})
+			p, md5Hex, skipped, durMs, upErr := s.mgr.UploadGcodeWithProgress(
+				fileName,
+				payload,
+				skipSame,
+				func(sent, total int) {
+					pct := 0
+					if total > 0 {
+						pct = (sent * 100) / total
+						if pct > 100 {
+							pct = 100
+						}
+					}
+					s.uploads.Update(jobID, func(j *generated.UploadJob) {
+						j.SentBytes = int64(sent)
+						j.ProgressPct = pct
+					})
+				},
+			)
+			if upErr != nil {
+				msg := upErr.Error()
+				s.uploads.Update(jobID, func(j *generated.UploadJob) {
+					j.State = generated.UploadJobStatusError
+					j.Error = &msg
+				})
+				return
+			}
+			md5Copy := md5Hex
+			s.uploads.Update(jobID, func(j *generated.UploadJob) {
+				j.State = generated.UploadJobStatusDone
+				j.Path = p
+				j.Md5 = &md5Copy
+				j.Skipped = skipped
+				j.DurationMs = durMs
+				j.SentBytes = int64(len(payload))
+				j.ProgressPct = 100
+			})
+		}(job.Id, name, data, skip)
+		writeJSON(w, http.StatusAccepted, job)
 		return
 	}
 	p, md5Hex, skipped, durMs, err := s.mgr.UploadGcode(name, data, skip)
@@ -252,6 +304,16 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		Skipped:    skipped,
 		DurationMs: durMs,
 	})
+}
+
+func (s *Server) handleGetUpload(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	job, ok := s.uploads.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "upload job not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {

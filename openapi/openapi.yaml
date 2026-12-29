@@ -152,6 +152,13 @@ paths:
           schema:
             type: boolean
             default: true
+        - name: async
+          in: query
+          required: false
+          description: If true, returns 202 Accepted with an UploadJob for live XMODEM progress polling
+          schema:
+            type: boolean
+            default: false
       requestBody:
         required: true
         content:
@@ -166,6 +173,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UploadResponse"
+        "202":
+          description: Asynchronous upload job queued
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadJob"
         "400":
           $ref: "#/components/responses/ErrorResponse"
         "401":
@@ -174,6 +187,31 @@ paths:
           $ref: "#/components/responses/ConflictResponse"
         "503":
           $ref: "#/components/responses/UnavailableResponse"
+
+  /api/v1/files/uploads/{id}:
+    get:
+      operationId: getUploadJob
+      tags: [files]
+      summary: Get status and live XMODEM transfer progress of an async upload job
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Upload job snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadJob"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
 
   /api/v1/files/mkdir:
     post:
@@ -1016,6 +1054,40 @@ components:
         durationMs:
           type: integer
           format: int64
+
+    UploadJobStatus:
+      type: string
+      enum: [queued, running, done, error]
+
+    UploadJob:
+      type: object
+      required: [id, state, path, bytes, sentBytes, progressPct, skipped, durationMs]
+      properties:
+        id:
+          type: string
+        state:
+          $ref: "#/components/schemas/UploadJobStatus"
+        path:
+          type: string
+        bytes:
+          type: integer
+          format: int64
+        sentBytes:
+          type: integer
+          format: int64
+        progressPct:
+          type: integer
+          minimum: 0
+          maximum: 100
+        md5:
+          type: string
+        skipped:
+          type: boolean
+        durationMs:
+          type: integer
+          format: int64
+        error:
+          type: string
 
     PlayJobRequest:
       type: object

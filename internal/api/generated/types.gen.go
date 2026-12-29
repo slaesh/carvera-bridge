@@ -13,10 +13,10 @@ const (
 
 // Defines values for BackupJobStatus.
 const (
-	Completed BackupJobStatus = "completed"
-	Failed    BackupJobStatus = "failed"
-	Pending   BackupJobStatus = "pending"
-	Running   BackupJobStatus = "running"
+	BackupJobStatusCompleted BackupJobStatus = "completed"
+	BackupJobStatusFailed    BackupJobStatus = "failed"
+	BackupJobStatusPending   BackupJobStatus = "pending"
+	BackupJobStatusRunning   BackupJobStatus = "running"
 )
 
 // Defines values for BridgeLogLevel.
@@ -44,6 +44,14 @@ const (
 // Defines values for StatusEventType.
 const (
 	Status StatusEventType = "status"
+)
+
+// Defines values for UploadJobStatus.
+const (
+	UploadJobStatusDone    UploadJobStatus = "done"
+	UploadJobStatusError   UploadJobStatus = "error"
+	UploadJobStatusQueued  UploadJobStatus = "queued"
+	UploadJobStatusRunning UploadJobStatus = "running"
 )
 
 // Defines values for WireProtocol.
@@ -319,6 +327,23 @@ type ToolStatus struct {
 	Tlo              float64  `json:"tlo"`
 }
 
+// UploadJob defines model for UploadJob.
+type UploadJob struct {
+	Bytes       int64           `json:"bytes"`
+	DurationMs  int64           `json:"durationMs"`
+	Error       *string         `json:"error,omitempty"`
+	Id          string          `json:"id"`
+	Md5         *string         `json:"md5,omitempty"`
+	Path        string          `json:"path"`
+	ProgressPct int             `json:"progressPct"`
+	SentBytes   int64           `json:"sentBytes"`
+	Skipped     bool            `json:"skipped"`
+	State       UploadJobStatus `json:"state"`
+}
+
+// UploadJobStatus defines model for UploadJobStatus.
+type UploadJobStatus string
+
 // UploadResponse defines model for UploadResponse.
 type UploadResponse struct {
 	Bytes      int64  `json:"bytes"`
@@ -390,6 +415,9 @@ type MakeDirJSONBody struct {
 type UploadFileParams struct {
 	Name       string `form:"name" json:"name"`
 	SkipIfSame *bool  `form:"skipIfSame,omitempty" json:"skipIfSame,omitempty"`
+
+	// Async If true, returns 202 Accepted with an UploadJob for live XMODEM progress polling
+	Async *bool `form:"async,omitempty" json:"async,omitempty"`
 }
 
 // GetLogsParams defines parameters for GetLogs.

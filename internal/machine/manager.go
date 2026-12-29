@@ -603,6 +603,15 @@ func (m *Manager) ListFiles(dir string) ([]FileEntry, string, error) {
 }
 
 func (m *Manager) UploadGcode(name string, data []byte, skipIfSame bool) (string, string, bool, int64, error) {
+	return m.UploadGcodeWithProgress(name, data, skipIfSame, nil)
+}
+
+func (m *Manager) UploadGcodeWithProgress(
+	name string,
+	data []byte,
+	skipIfSame bool,
+	onProgress func(sent, total int),
+) (string, string, bool, int64, error) {
 	target, err := ValidateGcodePath("/sd/gcodes/" + path.Base(strings.TrimSpace(name)))
 	if err != nil {
 		return "", "", false, 0, err
@@ -641,7 +650,7 @@ func (m *Manager) UploadGcode(name string, data []byte, skipIfSame bool) (string
 	if _, err := m.tr.Write(m.session.EncodeFileCommand("upload " + protocol.EscapePath(target))); err != nil {
 		return target, "", false, 0, err
 	}
-	md5Hex, err := xmodem.SendFramed(m.tr, data, nil)
+	md5Hex, err := xmodem.SendFramed(m.tr, data, onProgress)
 	if err != nil {
 		return target, "", false, 0, err
 	}
