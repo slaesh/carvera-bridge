@@ -55,12 +55,23 @@ func main() {
 	addr := *transportAddr
 	if addr == "" {
 		log.Println("auto-discovering Carvera on UDP 3333 ...")
-		name, ip, port, err := transport.DiscoverUDP(ctx, 10*time.Second)
-		if err != nil {
-			log.Fatalf("discovery failed (pass --transport tcp://ip:2222): %v", err)
+		for {
+			name, ip, port, err := transport.DiscoverUDP(ctx, 10*time.Second)
+			if err == nil {
+				addr = fmt.Sprintf("tcp://%s:%d", ip, port)
+				log.Printf("discovered %s at %s", name, addr)
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			log.Printf("discovery timed out (%v); retrying in 5s (pass --transport tcp://ip:2222 or serial://... to skip)", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(5 * time.Second):
+			}
 		}
-		addr = fmt.Sprintf("tcp://%s:%d", ip, port)
-		log.Printf("discovered %s at %s", name, addr)
 	}
 
 	var tr transport.Transport

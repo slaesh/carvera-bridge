@@ -155,7 +155,11 @@ func (s *Server) beaconLoop(ctx context.Context) {
 			if s.clients.Load() > 0 {
 				busy = 1
 			}
-			msg := fmt.Sprintf("%s,%s,2222,%d", s.beaconName, s.advertiseIP, busy)
+			relayPort := "2222"
+			if _, p, err := net.SplitHostPort(s.tcpAddr); err == nil && p != "" {
+				relayPort = p
+			}
+			msg := fmt.Sprintf("%s,%s,%s,%d", s.beaconName, s.advertiseIP, relayPort, busy)
 			_, _ = conn.Write([]byte(msg))
 		}
 	}

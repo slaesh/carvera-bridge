@@ -56,15 +56,15 @@ func cleanSDPath(raw string) string {
 	return cleaned
 }
 
-var blockedMDIPrefixes = []string{
-	"rm ",
-	"mv ",
-	"format",
-	"config-default",
-	"config-restore",
-	"update",
-	"upload ",
-	"download ",
+var blockedMDICommands = map[string]bool{
+	"rm":             true,
+	"mv":             true,
+	"format":         true,
+	"config-default": true,
+	"config-restore": true,
+	"update":         true,
+	"upload":         true,
+	"download":       true,
 }
 
 // ValidateMDICommand blocks destructive SD/firmware commands when safeMode is active.
@@ -76,11 +76,12 @@ func ValidateMDICommand(cmd string, safeMode bool) error {
 	if !safeMode {
 		return nil
 	}
-	lower := strings.ToLower(trimmed)
-	for _, prefix := range blockedMDIPrefixes {
-		if strings.HasPrefix(lower, prefix) || lower == strings.TrimSpace(prefix) {
-			return ErrForbiddenMDI
-		}
+	fields := strings.Fields(strings.ToLower(trimmed))
+	if len(fields) == 0 {
+		return ErrForbiddenMDI
+	}
+	if blockedMDICommands[fields[0]] {
+		return ErrForbiddenMDI
 	}
 	return nil
 }

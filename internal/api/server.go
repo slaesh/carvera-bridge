@@ -74,7 +74,7 @@ func (r *statusRecorder) Flush() {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Allow-Origin", s.cfg.AllowOrigin)
 	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
-	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
 	if r.Method == http.MethodOptions {
 		w.WriteHeader(http.StatusNoContent)
 		return
@@ -480,6 +480,17 @@ func (s *Server) handleMDI(w http.ResponseWriter, r *http.Request) {
 
 // handleSSE streams live status snapshots over Server-Sent Events (zero dependencies).
 func (s *Server) handleSSE(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Token != "" {
+		want := "Bearer " + s.cfg.Token
+		auth := r.Header.Get("Authorization")
+		qToken := r.URL.Query().Get("token")
+		headerOK := subtle.ConstantTimeCompare([]byte(auth), []byte(want)) == 1
+		queryOK := qToken != "" && subtle.ConstantTimeCompare([]byte(qToken), []byte(s.cfg.Token)) == 1
+		if !headerOK && !queryOK {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid bearer token")
+			return
+		}
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "no_flusher", "streaming unsupported")
