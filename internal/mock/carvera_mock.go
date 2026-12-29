@@ -312,9 +312,9 @@ func (s *CarveraServer) handleTextCmd(c net.Conn, cmd string) {
 			}
 		}
 		if out.Len() > 0 {
-			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeLoadInfo, []byte(out.String())))
+			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte(out.String())))
 		}
-		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeLoadFinish, nil))
+		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte{0x04}))
 	case strings.HasPrefix(cmd, "config-set sd "):
 		rest := strings.TrimPrefix(cmd, "config-set sd ")
 		fields := strings.Fields(rest)

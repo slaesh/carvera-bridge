@@ -59,6 +59,7 @@ func ParseConfigEntries(raw string) map[string]string {
 }
 
 // GetFirmwareConfig reads all entries from /sd/config.txt via `config-get-all -e` (read-only).
+// Carvera firmware streams `key=value\n` as normal text lines (PTYPE_NORMAL_INFO) terminated by EOT (0x04).
 func (m *Manager) GetFirmwareConfig() (map[string]string, error) {
 	if err := m.checkWritable(); err != nil {
 		return nil, err
@@ -66,11 +67,11 @@ func (m *Manager) GetFirmwareConfig() (map[string]string, error) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 
-	raw, err := m.execLoadCommandLocked("config-get-all -e", 10*time.Second)
+	lines, err := m.execCommandLocked("config-get-all -e", 2500*time.Millisecond)
 	if err != nil {
 		return nil, err
 	}
-	return ParseConfigEntries(strings.Join(raw, "\n")), nil
+	return ParseConfigEntries(strings.Join(lines, "\n")), nil
 }
 
 // SetFirmwareConfig persists one or more configuration keys on /sd/config.txt via
