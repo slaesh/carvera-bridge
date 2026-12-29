@@ -562,6 +562,16 @@ func (m *Manager) SendMDI(cmd string) ([]string, error) {
 }
 
 func (m *Manager) ListFiles(dir string) ([]FileEntry, string, error) {
+	return m.listFilesInternal(dir, false)
+}
+
+// ListFilesAll lists directory entries including hidden dotfiles via `ls -e -a -s`.
+// On firmware without `-a` support, unknown flags are ignored safely.
+func (m *Manager) ListFilesAll(dir string) ([]FileEntry, string, error) {
+	return m.listFilesInternal(dir, true)
+}
+
+func (m *Manager) listFilesInternal(dir string, includeHidden bool) ([]FileEntry, string, error) {
 	cleanDir, err := ValidateDirPath(dir)
 	if err != nil {
 		return nil, "", err
@@ -571,7 +581,11 @@ func (m *Manager) ListFiles(dir string) ([]FileEntry, string, error) {
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	lines, err := m.execLoadCommandLocked("ls -e -s "+protocol.EscapePath(cleanDir), 2500*time.Millisecond)
+	lsCmd := "ls -e -s "
+	if includeHidden {
+		lsCmd = "ls -e -a -s "
+	}
+	lines, err := m.execLoadCommandLocked(lsCmd+protocol.EscapePath(cleanDir), 2500*time.Millisecond)
 	if err != nil {
 		return nil, cleanDir, err
 	}
@@ -769,7 +783,7 @@ func (m *Manager) deleteDirRecursive(clean string, depth int) error {
 	if depth > 10 {
 		return fmt.Errorf("delete failed: max directory depth exceeded at %s", clean)
 	}
-	entries, _, err := m.ListFiles(clean)
+	entries, _, err := m.ListFilesAll(clean)
 	if err != nil {
 		return err
 	}
