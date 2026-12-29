@@ -91,6 +91,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/status", s.handleStatus)
 	s.mux.HandleFunc("GET /api/v1/files", s.handleListFiles)
 	s.mux.HandleFunc("DELETE /api/v1/files", s.withAuth(s.handleDeleteFile))
+	s.mux.HandleFunc("POST /api/v1/files/mkdir", s.withAuth(s.handleMakeDir))
 	s.mux.HandleFunc("POST /api/v1/files/upload", s.withAuth(s.handleUpload))
 	s.mux.HandleFunc("GET /api/v1/files/download", s.withAuth(s.handleDownload))
 	s.mux.HandleFunc("POST /api/v1/backup", s.withAuth(s.handleBackup))
@@ -256,6 +257,21 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	rawPath := r.URL.Query().Get("path")
 	if err := s.mgr.DeleteGcode(rawPath); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, generated.OkResponse{Ok: true})
+}
+
+func (s *Server) handleMakeDir(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON body")
+		return
+	}
+	if err := s.mgr.MakeDir(body.Path); err != nil {
 		writeDomainError(w, err)
 		return
 	}

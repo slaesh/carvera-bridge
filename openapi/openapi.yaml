@@ -151,6 +151,40 @@ paths:
         "503":
           $ref: "#/components/responses/UnavailableResponse"
 
+  /api/v1/files/mkdir:
+    post:
+      operationId: makeDir
+      tags: [files]
+      summary: Create a subdirectory under /sd/gcodes/
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [path]
+              properties:
+                path:
+                  type: string
+                  example: /sd/gcodes/holz
+      responses:
+        "200":
+          description: Directory created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+        "503":
+          $ref: "#/components/responses/UnavailableResponse"
+
   /api/v1/files/download:
     get:
       operationId: downloadFile

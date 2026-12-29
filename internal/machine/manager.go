@@ -740,6 +740,26 @@ func (m *Manager) DeleteGcode(rawPath string) error {
 	return checkFirmwareLinesError("delete", lines)
 }
 
+// MakeDir creates a subdirectory strictly under /sd/gcodes/ using Smoothieware's `mkdir`.
+func (m *Manager) MakeDir(rawPath string) error {
+	clean, err := ValidateGcodePath(rawPath)
+	if err != nil {
+		return err
+	}
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	cmd := "mkdir " + protocol.EscapePath(clean)
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	lines, err := m.execCommandLocked(cmd, 1500*time.Millisecond)
+	log.Printf("mkdir %q -> err=%v lines=%q", clean, err, lines)
+	if err != nil {
+		return err
+	}
+	return checkFirmwareLinesError("mkdir", lines)
+}
+
 func (m *Manager) PlayJob(rawPath string, ocodes bool) error {
 	clean, err := ValidateGcodePath(rawPath)
 	if err != nil {
