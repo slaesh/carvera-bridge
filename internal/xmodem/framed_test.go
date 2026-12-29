@@ -49,18 +49,13 @@ func newPipePair(t *testing.T) (*pipeIO, *pipeIO) {
 	return &pipeIO{client}, &pipeIO{server}
 }
 
-func readFrame(t *testing.T, rw IO, dec *protocol.FrameDecoder, buf []byte) protocol.Frame {
+func readFrame(t *testing.T, fr *frameReader) protocol.Frame {
 	t.Helper()
-	_ = rw.SetReadDeadline(time.Now().Add(3 * time.Second))
-	for {
-		n, err := rw.Read(buf)
-		if err != nil {
-			t.Fatalf("readFrame error: %v", err)
-		}
-		if frames := dec.Feed(buf[:n]); len(frames) > 0 {
-			return frames[0]
-		}
+	f, err := fr.next(3 * time.Second)
+	if err != nil {
+		t.Fatalf("readFrame error: %v", err)
 	}
+	return f
 }
 
 func TestSendFramedMultiPacketWithRetryAndProgress(t *testing.T) {
@@ -71,11 +66,10 @@ func TestSendFramedMultiPacketWithRetryAndProgress(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		dec := protocol.NewFrameDecoder()
-		buf := make([]byte, 4096)
+		fr := newFrameReader(fw)
 
 		// 1. Expect MD5 from host; send duplicate MD5 first, then VIEW.
-		f := readFrame(t, fw, dec, buf)
+		f := readFrame(t, fr)
 		if f.Type != protocol.PTypeFileMD5 || string(f.Payload) != wantMD5 {
 			errCh <- errors.New("unexpected initial MD5 frame")
 			return
@@ -85,7 +79,7 @@ func TestSendFramedMultiPacketWithRetryAndProgress(t *testing.T) {
 
 		// 2. Expect VIEW(totalPackets, pktSize) (ignore any resent MD5 frame).
 		for {
-			f = readFrame(t, fw, dec, buf)
+			f = readFrame(t, fr)
 			if f.Type == protocol.PTypeFileMD5 {
 				continue
 			}
@@ -105,7 +99,7 @@ func TestSendFramedMultiPacketWithRetryAndProgress(t *testing.T) {
 			var req [4]byte
 			binary.BigEndian.PutUint32(req[:], seq)
 			_, _ = fw.Write(protocol.BuildFrame(protocol.PTypeFileData, req[:]))
-			f = readFrame(t, fw, dec, buf)
+			f = readFrame(t, fr)
 			if f.Type != protocol.PTypeFileData || binary.BigEndian.Uint32(f.Payload[0:4]) != seq {
 				errCh <- errors.New("unexpected data frame")
 				return
@@ -113,7 +107,7 @@ func TestSendFramedMultiPacketWithRetryAndProgress(t *testing.T) {
 			if seq == 2 && !retried {
 				retried = true
 				_, _ = fw.Write(protocol.BuildFrame(protocol.PTypeFileRetry, nil))
-				f = readFrame(t, fw, dec, buf)
+				f = readFrame(t, fr)
 				if f.Type != protocol.PTypeFileData || binary.BigEndian.Uint32(f.Payload[0:4]) != seq {
 					errCh <- errors.New("expected retry data frame")
 					return
@@ -158,9 +152,8 @@ func TestSendFramedCancelAndUnexpectedResponse(t *testing.T) {
 	// Firmware cancels immediately after MD5.
 	host, fw := newPipePair(t)
 	go func() {
-		dec := protocol.NewFrameDecoder()
-		buf := make([]byte, 1024)
-		_ = readFrame(t, fw, dec, buf)
+		fr := newFrameReader(fw)
+		_ = readFrame(t, fr)
 		_, _ = fw.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
 	}()
 	if _, err := SendFramed(host, []byte("M30\n"), nil); !errors.Is(err, ErrCanceled) {
@@ -171,17 +164,16 @@ func TestSendFramedCancelAndUnexpectedResponse(t *testing.T) {
 	host2, fw2 := newPipePair(t)
 	sawCan := make(chan bool, 1)
 	go func() {
-		dec := protocol.NewFrameDecoder()
-		buf := make([]byte, 2048)
-		_ = readFrame(t, fw2, dec, buf) // MD5
+		fr := newFrameReader(fw2)
+		_ = readFrame(t, fr) // MD5
 		_, _ = fw2.Write(protocol.BuildFrame(protocol.PTypeFileView, nil))
-		_ = readFrame(t, fw2, dec, buf) // VIEW
+		_ = readFrame(t, fr) // VIEW
 		var seq [4]byte
 		binary.BigEndian.PutUint32(seq[:], 1)
 		_, _ = fw2.Write(protocol.BuildFrame(protocol.PTypeFileData, seq[:]))
-		_ = readFrame(t, fw2, dec, buf) // DATA seq=1
+		_ = readFrame(t, fr) // DATA seq=1
 		_, _ = fw2.Write(protocol.BuildFrame(protocol.PTypeFileMD5, []byte("bad")))
-		f := readFrame(t, fw2, dec, buf)
+		f := readFrame(t, fr)
 		sawCan <- (f.Type == protocol.PTypeFileCan)
 	}()
 	if _, err := SendFramed(host2, []byte("M30\n"), nil); err == nil {
@@ -199,18 +191,17 @@ func TestRecvFramedMultiPacketRetryAndMD5(t *testing.T) {
 	wantMD5 := hex.EncodeToString(sum[:])
 
 	go func() {
-		dec := protocol.NewFrameDecoder()
-		buf := make([]byte, 4096)
+		fr := newFrameReader(fw)
 
 		// 1. MD5 request
-		f := readFrame(t, fw, dec, buf)
+		f := readFrame(t, fr)
 		if f.Type != protocol.PTypeFileMD5 {
 			return
 		}
 		_, _ = fw.Write(protocol.BuildFrame(protocol.PTypeFileMD5, append([]byte(wantMD5), 0x00)))
 
 		// 2. VIEW request (send an extra MD5 first to test skipping)
-		f = readFrame(t, fw, dec, buf)
+		f = readFrame(t, fr)
 		if f.Type != protocol.PTypeFileView {
 			return
 		}
@@ -221,14 +212,14 @@ func TestRecvFramedMultiPacketRetryAndMD5(t *testing.T) {
 		_, _ = fw.Write(protocol.BuildFrame(protocol.PTypeFileView, view[:]))
 
 		// 3. Seq 1 (send wrong seq once -> verify host retries with 0xB6)
-		f = readFrame(t, fw, dec, buf)
+		f = readFrame(t, fr)
 		if f.Type != protocol.PTypeFileData {
 			return
 		}
 		var wrong [8]byte
 		binary.BigEndian.PutUint32(wrong[0:4], 99)
 		_, _ = fw.Write(protocol.BuildFrame(protocol.PTypeFileData, wrong[:]))
-		f = readFrame(t, fw, dec, buf)
+		f = readFrame(t, fr)
 		if f.Type != protocol.PTypeFileRetry {
 			return
 		}
@@ -236,7 +227,7 @@ func TestRecvFramedMultiPacketRetryAndMD5(t *testing.T) {
 		_, _ = fw.Write(protocol.BuildFrame(protocol.PTypeFileData, p1))
 
 		// 4. Seq 2
-		f = readFrame(t, fw, dec, buf)
+		f = readFrame(t, fr)
 		if f.Type != protocol.PTypeFileData {
 			return
 		}
@@ -244,7 +235,7 @@ func TestRecvFramedMultiPacketRetryAndMD5(t *testing.T) {
 		_, _ = fw.Write(protocol.BuildFrame(protocol.PTypeFileData, p2))
 
 		// 5. END
-		f = readFrame(t, fw, dec, buf)
+		f = readFrame(t, fr)
 		if f.Type == protocol.PTypeFileEnd {
 			_, _ = fw.Write(protocol.BuildFrame(protocol.PTypeFileEnd, nil))
 		}
@@ -267,11 +258,10 @@ func TestRecvFramedIfModifiedAndMD5MismatchAndCancel(t *testing.T) {
 	md5Str := strings.Repeat("a", 32)
 	sawCan := make(chan bool, 1)
 	go func() {
-		dec := protocol.NewFrameDecoder()
-		buf := make([]byte, 1024)
-		_ = readFrame(t, fw, dec, buf)
+		fr := newFrameReader(fw)
+		_ = readFrame(t, fr)
 		_, _ = fw.Write(protocol.BuildFrame(protocol.PTypeFileMD5, []byte(md5Str)))
-		f := readFrame(t, fw, dec, buf)
+		f := readFrame(t, fr)
 		sawCan <- (f.Type == protocol.PTypeFileCan)
 	}()
 	_, gotMD5, err := RecvFramedIfModified(host, io.Discard, md5Str, nil)
@@ -285,9 +275,8 @@ func TestRecvFramedIfModifiedAndMD5MismatchAndCancel(t *testing.T) {
 	// Cancel during MD5 phase.
 	host2, fw2 := newPipePair(t)
 	go func() {
-		dec := protocol.NewFrameDecoder()
-		buf := make([]byte, 1024)
-		_ = readFrame(t, fw2, dec, buf)
+		fr := newFrameReader(fw2)
+		_ = readFrame(t, fr)
 		_, _ = fw2.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
 	}()
 	if _, _, err := RecvFramed(host2, io.Discard, nil); !errors.Is(err, ErrCanceled) {
@@ -297,18 +286,17 @@ func TestRecvFramedIfModifiedAndMD5MismatchAndCancel(t *testing.T) {
 	// MD5 mismatch after full download.
 	host3, fw3 := newPipePair(t)
 	go func() {
-		dec := protocol.NewFrameDecoder()
-		buf := make([]byte, 1024)
-		_ = readFrame(t, fw3, dec, buf) // MD5 req
+		fr := newFrameReader(fw3)
+		_ = readFrame(t, fr) // MD5 req
 		_, _ = fw3.Write(protocol.BuildFrame(protocol.PTypeFileMD5, []byte("00000000000000000000000000000000")))
-		_ = readFrame(t, fw3, dec, buf) // VIEW req
+		_ = readFrame(t, fr) // VIEW req
 		var view [6]byte
 		binary.BigEndian.PutUint32(view[0:4], 1)
 		binary.BigEndian.PutUint16(view[4:6], 512)
 		_, _ = fw3.Write(protocol.BuildFrame(protocol.PTypeFileView, view[:]))
-		_ = readFrame(t, fw3, dec, buf) // seq 1
+		_ = readFrame(t, fr) // seq 1
 		_, _ = fw3.Write(protocol.BuildFrame(protocol.PTypeFileData, []byte{0, 0, 0, 1, 'h', 'i'}))
-		_ = readFrame(t, fw3, dec, buf) // END
+		_ = readFrame(t, fr) // END
 		_, _ = fw3.Write(protocol.BuildFrame(protocol.PTypeFileEnd, nil))
 	}()
 	if _, _, err := RecvFramed(host3, io.Discard, nil); !errors.Is(err, ErrMD5Invalid) {
