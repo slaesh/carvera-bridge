@@ -52,6 +52,19 @@ const (
 	Smoothie WireProtocol = "smoothie"
 )
 
+// AnchorPoint defines model for AnchorPoint.
+type AnchorPoint struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+}
+
+// AnchorsResponse defines model for AnchorsResponse.
+type AnchorsResponse struct {
+	Anchor1       AnchorPoint `json:"anchor1"`
+	Anchor2       AnchorPoint `json:"anchor2"`
+	Anchor2Offset AnchorPoint `json:"anchor2Offset"`
+}
+
 // BackupJob defines model for BackupJob.
 type BackupJob struct {
 	CurrentFile *string         `json:"currentFile,omitempty"`
@@ -108,6 +121,34 @@ type CutterCompStatus struct {
 	NominalDiameter float64 `json:"nominalDiameter"`
 	Radius          float64 `json:"radius"`
 	Wear            float64 `json:"wear"`
+}
+
+// DiagnoseState defines model for DiagnoseState.
+type DiagnoseState struct {
+	AirOn               *bool `json:"airOn,omitempty"`
+	AtcHome             *bool `json:"atcHome,omitempty"`
+	CalibrateTriggered  *bool `json:"calibrateTriggered,omitempty"`
+	CoverOpen           *bool `json:"coverOpen,omitempty"`
+	EStopTriggered      *bool `json:"eStopTriggered,omitempty"`
+	EndstopXMax         *bool `json:"endstopXMax,omitempty"`
+	EndstopXMin         *bool `json:"endstopXMin,omitempty"`
+	EndstopYMax         *bool `json:"endstopYMax,omitempty"`
+	EndstopYMin         *bool `json:"endstopYMin,omitempty"`
+	EndstopZMax         *bool `json:"endstopZMax,omitempty"`
+	LaserLevel          *int  `json:"laserLevel,omitempty"`
+	LaserOn             *bool `json:"laserOn,omitempty"`
+	LightOn             *bool `json:"lightOn,omitempty"`
+	ProbeTriggered      *bool `json:"probeTriggered,omitempty"`
+	Rssi                *int  `json:"rssi,omitempty"`
+	SpindleFanLevel     *int  `json:"spindleFanLevel,omitempty"`
+	SpindleFanOn        *bool `json:"spindleFanOn,omitempty"`
+	SpindleLevel        *int  `json:"spindleLevel,omitempty"`
+	SpindleOn           *bool `json:"spindleOn,omitempty"`
+	ToolSensorPowerOn   *bool `json:"toolSensorPowerOn,omitempty"`
+	ToolSensorTriggered *bool `json:"toolSensorTriggered,omitempty"`
+	VacuumLevel         *int  `json:"vacuumLevel,omitempty"`
+	VacuumOn            *bool `json:"vacuumOn,omitempty"`
+	WirelessProbeCharge *bool `json:"wirelessProbeCharge,omitempty"`
 }
 
 // ErrorEnvelope defines model for ErrorEnvelope.
@@ -187,6 +228,7 @@ type MachineStatus struct {
 	ActiveCoordSystem int               `json:"activeCoordSystem"`
 	AtcState          *int              `json:"atcState,omitempty"`
 	CutterComp        *CutterCompStatus `json:"cutterComp,omitempty"`
+	Diagnose          *DiagnoseState    `json:"diagnose,omitempty"`
 	Feed              *FeedStatus       `json:"feed,omitempty"`
 	HaltReason        *int              `json:"haltReason,omitempty"`
 	Job               *JobStatus        `json:"job,omitempty"`
@@ -321,6 +363,9 @@ type CreateBackupParams struct {
 // DeleteFileParams defines parameters for DeleteFile.
 type DeleteFileParams struct {
 	Path string `form:"path" json:"path"`
+
+	// Recursive Recursively delete all files and subdirectories inside a folder under /sd/gcodes/
+	Recursive *bool `form:"recursive,omitempty" json:"recursive,omitempty"`
 }
 
 // ListFilesParams defines parameters for ListFiles.
@@ -336,6 +381,11 @@ type DownloadFileParams struct {
 	IfMatchMd5 *string `form:"ifMatchMd5,omitempty" json:"ifMatchMd5,omitempty"`
 }
 
+// MakeDirJSONBody defines parameters for MakeDir.
+type MakeDirJSONBody struct {
+	Path string `json:"path"`
+}
+
 // UploadFileParams defines parameters for UploadFile.
 type UploadFileParams struct {
 	Name       string `form:"name" json:"name"`
@@ -349,6 +399,9 @@ type GetLogsParams struct {
 
 // SetOverrideJSONRequestBody defines body for SetOverride for application/json ContentType.
 type SetOverrideJSONRequestBody = OverrideRequest
+
+// MakeDirJSONRequestBody defines body for MakeDir for application/json ContentType.
+type MakeDirJSONRequestBody MakeDirJSONBody
 
 // PlayJobJSONRequestBody defines body for PlayJob for application/json ContentType.
 type PlayJobJSONRequestBody = PlayJobRequest

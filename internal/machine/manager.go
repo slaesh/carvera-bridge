@@ -790,6 +790,81 @@ func (m *Manager) deleteDirRecursive(clean string, depth int) error {
 	return nil
 }
 
+// AnchorPoint holds a 2D machine coordinate in millimeters.
+type AnchorPoint struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+}
+
+// AnchorsInfo contains the firmware-calibrated anchor coordinates (read-only).
+type AnchorsInfo struct {
+	Anchor1       AnchorPoint `json:"anchor1"`
+	Anchor2       AnchorPoint `json:"anchor2"`
+	Anchor2Offset AnchorPoint `json:"anchor2Offset"`
+}
+
+// parseConfigFloat extracts the numeric value from a Smoothieware `config-get` reply:
+// `cached: coordinate.anchor1_x is set to -360.158`
+func parseConfigFloat(lines []string) (float64, bool) {
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		idx := strings.Index(line, "is set to ")
+		if idx < 0 {
+			continue
+		}
+		valStr := strings.TrimSpace(line[idx+len("is set to "):])
+		if f, err := strconv.ParseFloat(valStr, 64); err == nil {
+			return f, true
+		}
+	}
+	return 0, false
+}
+
+// GetAnchors reads the effective anchor coordinates from Smoothieware's config cache
+// (read-only, never modifies machine state).
+func (m *Manager) GetAnchors() (AnchorsInfo, error) {
+	if err := m.checkWritable(); err != nil {
+		return AnchorsInfo{}, err
+	}
+	readKey := func(key string) (float64, bool, error) {
+		m.opMu.Lock()
+		defer m.opMu.Unlock()
+		lines, err := m.execCommandLocked("config-get "+key, 1500*time.Millisecond)
+		if err != nil {
+			return 0, false, err
+		}
+		v, ok := parseConfigFloat(lines)
+		return v, ok, nil
+	}
+
+	a1x, ok1x, err := readKey("coordinate.anchor1_x")
+	if err != nil {
+		return AnchorsInfo{}, err
+	}
+	a1y, ok1y, err := readKey("coordinate.anchor1_y")
+	if err != nil {
+		return AnchorsInfo{}, err
+	}
+	if !ok1x || !ok1y {
+		return AnchorsInfo{}, fmt.Errorf("anchor1 coordinates not found in firmware config")
+	}
+
+	offX := 90.0
+	if v, ok, err := readKey("coordinate.anchor2_offset_x"); err == nil && ok {
+		offX = v
+	}
+	offY := 45.0
+	if v, ok, err := readKey("coordinate.anchor2_offset_y"); err == nil && ok {
+		offY = v
+	}
+
+	return AnchorsInfo{
+		Anchor1:       AnchorPoint{X: a1x, Y: a1y},
+		Anchor2Offset: AnchorPoint{X: offX, Y: offY},
+		Anchor2:       AnchorPoint{X: a1x + offX, Y: a1y + offY},
+	}, nil
+}
+
 // MakeDir creates a subdirectory strictly under /sd/gcodes/ using Smoothieware's `mkdir`.
 func (m *Manager) MakeDir(rawPath string) error {
 	clean, err := ValidateGcodePath(rawPath)

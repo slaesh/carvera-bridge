@@ -55,6 +55,23 @@ paths:
               schema:
                 $ref: "#/components/schemas/StatusEvent"
 
+  /api/v1/anchors:
+    get:
+      operationId: getAnchors
+      tags: [system]
+      summary: Read-only calibrated machine anchor coordinates from firmware config cache
+      responses:
+        "200":
+          description: Calibrated anchor positions (machine coordinates in mm)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AnchorsResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+        "503":
+          $ref: "#/components/responses/UnavailableResponse"
+
   /api/v1/files:
     get:
       operationId: listFiles
@@ -1070,3 +1087,25 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/BackupJob"
+
+    AnchorPoint:
+      type: object
+      required: [x, y]
+      properties:
+        x:
+          type: number
+          format: double
+        y:
+          type: number
+          format: double
+
+    AnchorsResponse:
+      type: object
+      required: [anchor1, anchor2, anchor2Offset]
+      properties:
+        anchor1:
+          $ref: "#/components/schemas/AnchorPoint"
+        anchor2:
+          $ref: "#/components/schemas/AnchorPoint"
+        anchor2Offset:
+          $ref: "#/components/schemas/AnchorPoint"

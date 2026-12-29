@@ -89,6 +89,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v1/info", s.handleInfo)
 	s.mux.HandleFunc("GET /api/v1/status", s.handleStatus)
+	s.mux.HandleFunc("GET /api/v1/anchors", s.handleGetAnchors)
 	s.mux.HandleFunc("GET /api/v1/files", s.handleListFiles)
 	s.mux.HandleFunc("DELETE /api/v1/files", s.withAuth(s.handleDeleteFile))
 	s.mux.HandleFunc("POST /api/v1/files/mkdir", s.withAuth(s.handleMakeDir))
@@ -155,6 +156,28 @@ func (s *Server) handleInfo(w http.ResponseWriter, _ *http.Request) {
 		Owner:           generated.SessionOwner(snap.Owner),
 		RelayEnabled:    s.cfg.RelayEnabled,
 		RelayClients:    clients,
+	})
+}
+
+func (s *Server) handleGetAnchors(w http.ResponseWriter, _ *http.Request) {
+	anchors, err := s.mgr.GetAnchors()
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, generated.AnchorsResponse{
+		Anchor1: generated.AnchorPoint{
+			X: anchors.Anchor1.X,
+			Y: anchors.Anchor1.Y,
+		},
+		Anchor2: generated.AnchorPoint{
+			X: anchors.Anchor2.X,
+			Y: anchors.Anchor2.Y,
+		},
+		Anchor2Offset: generated.AnchorPoint{
+			X: anchors.Anchor2Offset.X,
+			Y: anchors.Anchor2Offset.Y,
+		},
 	})
 }
 
