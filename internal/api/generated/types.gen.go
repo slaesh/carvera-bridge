@@ -195,6 +195,17 @@ type FileListResponse struct {
 	Entries []FileEntry `json:"entries"`
 }
 
+// FirmwareConfigPatchRequest defines model for FirmwareConfigPatchRequest.
+type FirmwareConfigPatchRequest struct {
+	Values map[string]string `json:"values"`
+}
+
+// FirmwareConfigResponse defines model for FirmwareConfigResponse.
+type FirmwareConfigResponse struct {
+	Entries map[string]string `json:"entries"`
+	Updated *[]string         `json:"updated,omitempty"`
+}
+
 // HealthResponse defines model for HealthResponse.
 type HealthResponse struct {
 	Connected bool         `json:"connected"`
@@ -393,6 +404,12 @@ type CreateBackupParams struct {
 	Async *bool `form:"async,omitempty" json:"async,omitempty"`
 }
 
+// StreamEventsParams defines parameters for StreamEvents.
+type StreamEventsParams struct {
+	// Token Optional bearer token query parameter for browser EventSource clients
+	Token *string `form:"token,omitempty" json:"token,omitempty"`
+}
+
 // DeleteFileParams defines parameters for DeleteFile.
 type DeleteFileParams struct {
 	Path string `form:"path" json:"path"`
@@ -432,6 +449,9 @@ type UploadFileParams struct {
 type GetLogsParams struct {
 	Limit *int `form:"limit,omitempty" json:"limit,omitempty"`
 }
+
+// UpdateFirmwareConfigJSONRequestBody defines body for UpdateFirmwareConfig for application/json ContentType.
+type UpdateFirmwareConfigJSONRequestBody = FirmwareConfigPatchRequest
 
 // SetOverrideJSONRequestBody defines body for SetOverride for application/json ContentType.
 type SetOverrideJSONRequestBody = OverrideRequest

@@ -296,6 +296,51 @@ func (s *CarveraServer) handleTextCmd(c net.Conn, cmd string) {
 		s.state = "Run"
 		s.mu.Unlock()
 		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ok\n")))
+	case cmd == "config-get-all -e":
+		s.mu.Lock()
+		raw := string(s.files["/sd/config.txt"])
+		s.mu.Unlock()
+		var out strings.Builder
+		for _, line := range strings.Split(raw, "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				out.WriteString(fields[0] + "=" + fields[1] + "\n")
+			}
+		}
+		if out.Len() > 0 {
+			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeLoadInfo, []byte(out.String())))
+		}
+		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeLoadFinish, nil))
+	case strings.HasPrefix(cmd, "config-set sd "):
+		rest := strings.TrimPrefix(cmd, "config-set sd ")
+		fields := strings.Fields(rest)
+		if len(fields) < 2 {
+			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("error: invalid config-set\n")))
+			return
+		}
+		key, val := fields[0], fields[1]
+		s.mu.Lock()
+		raw := string(s.files["/sd/config.txt"])
+		lines := strings.Split(raw, "\n")
+		replaced := false
+		for i, line := range lines {
+			tf := strings.Fields(strings.TrimSpace(line))
+			if len(tf) >= 2 && tf[0] == key {
+				lines[i] = key + " " + val
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			lines = append(lines, key+" "+val)
+		}
+		s.files["/sd/config.txt"] = []byte(strings.Join(lines, "\n") + "\n")
+		s.mu.Unlock()
+		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte(fmt.Sprintf("sd: %s is set to %s\n", key, val))))
 	default:
 		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ok: "+cmd+"\n")))
 	}

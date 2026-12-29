@@ -119,6 +119,8 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/info", s.handleInfo)
 	s.mux.HandleFunc("GET /api/v1/status", s.handleStatus)
 	s.mux.HandleFunc("GET /api/v1/anchors", s.handleGetAnchors)
+	s.mux.HandleFunc("GET /api/v1/config", s.withAuth(s.handleGetFirmwareConfig))
+	s.mux.HandleFunc("PATCH /api/v1/config", s.withAuth(s.handleUpdateFirmwareConfig))
 	s.mux.HandleFunc("GET /api/v1/files", s.handleListFiles)
 	s.mux.HandleFunc("DELETE /api/v1/files", s.withAuth(s.handleDeleteFile))
 	s.mux.HandleFunc("POST /api/v1/files/mkdir", s.withAuth(s.handleMakeDir))
@@ -213,6 +215,38 @@ func (s *Server) handleGetAnchors(w http.ResponseWriter, _ *http.Request) {
 			Y: anchors.LaserOffset.Y,
 			Z: anchors.LaserOffset.Z,
 		},
+	})
+}
+
+func (s *Server) handleGetFirmwareConfig(w http.ResponseWriter, _ *http.Request) {
+	entries, err := s.mgr.GetFirmwareConfig()
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, generated.FirmwareConfigResponse{
+		Entries: entries,
+	})
+}
+
+func (s *Server) handleUpdateFirmwareConfig(w http.ResponseWriter, r *http.Request) {
+	var req generated.FirmwareConfigPatchRequest
+	if !decodeJSONBody(w, r, &req) {
+		return
+	}
+	updated, err := s.mgr.SetFirmwareConfig(req.Values)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	entries, err := s.mgr.GetFirmwareConfig()
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, generated.FirmwareConfigResponse{
+		Entries: entries,
+		Updated: &updated,
 	})
 }
 
