@@ -779,7 +779,15 @@ func (m *Manager) deleteDirRecursive(clean string, depth int) error {
 			}
 		}
 	}
-	return m.removeSinglePath(clean)
+	if err := m.removeSinglePath(clean); err != nil {
+		// Carvera firmware `ls` skips dotfiles (p->d_name[0] == '.'), so factory folders
+		// packaged on macOS can retain `.DS_Store` even after `ls` reports the folder empty.
+		_ = m.removeSinglePath(clean + "/.DS_Store")
+		if retryErr := m.removeSinglePath(clean); retryErr != nil {
+			return fmt.Errorf("%w (möglicherweise versteckte Dotfiles wie ._* im Ordner — die Carvera-Firmware blendet diese in `ls` aus)", retryErr)
+		}
+	}
+	return nil
 }
 
 // MakeDir creates a subdirectory strictly under /sd/gcodes/ using Smoothieware's `mkdir`.
