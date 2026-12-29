@@ -713,6 +713,7 @@ func checkFirmwareLinesError(action string, lines []string) error {
 			strings.Contains(lower, "not found") ||
 			strings.Contains(lower, "no such file") ||
 			strings.Contains(lower, "cannot ") ||
+			strings.Contains(lower, "could not ") ||
 			strings.Contains(lower, "failed") ||
 			strings.Contains(lower, "already playing") {
 			return fmt.Errorf("%s failed: %s", action, l)
@@ -722,13 +723,28 @@ func checkFirmwareLinesError(action string, lines []string) error {
 }
 
 func (m *Manager) DeleteGcode(rawPath string) error {
-	clean, err := ValidateGcodePath(rawPath)
+	return m.DeleteGcodeRecursive(rawPath, false)
+}
+
+func (m *Manager) DeleteGcodeRecursive(rawPath string, recursive bool) error {
+	trimmed := strings.TrimRight(strings.TrimSpace(rawPath), "/")
+	clean, err := ValidateGcodePath(trimmed)
 	if err != nil {
 		return err
+	}
+	if clean == "/sd/gcodes" {
+		return fmt.Errorf("%w: refusing to delete /sd/gcodes root", ErrForbiddenPath)
 	}
 	if err := m.checkWritable(); err != nil {
 		return err
 	}
+	if recursive {
+		return m.deleteDirRecursive(clean, 0)
+	}
+	return m.removeSinglePath(clean)
+}
+
+func (m *Manager) removeSinglePath(clean string) error {
 	cmd := "rm " + protocol.EscapePath(clean) + " -e"
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
@@ -738,6 +754,32 @@ func (m *Manager) DeleteGcode(rawPath string) error {
 		return err
 	}
 	return checkFirmwareLinesError("delete", lines)
+}
+
+func (m *Manager) deleteDirRecursive(clean string, depth int) error {
+	if depth > 10 {
+		return fmt.Errorf("delete failed: max directory depth exceeded at %s", clean)
+	}
+	entries, _, err := m.ListFiles(clean)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		child := strings.TrimRight(entry.Path, "/")
+		if _, err := ValidateGcodePath(child); err != nil {
+			return err
+		}
+		if entry.IsDir {
+			if err := m.deleteDirRecursive(child, depth+1); err != nil {
+				return err
+			}
+		} else {
+			if err := m.removeSinglePath(child); err != nil {
+				return err
+			}
+		}
+	}
+	return m.removeSinglePath(clean)
 }
 
 // MakeDir creates a subdirectory strictly under /sd/gcodes/ using Smoothieware's `mkdir`.

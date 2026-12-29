@@ -84,7 +84,7 @@ paths:
     delete:
       operationId: deleteFile
       tags: [files]
-      summary: Delete a file under /sd/gcodes/
+      summary: Delete a file or directory under /sd/gcodes/
       security:
         - bearerAuth: []
       parameters:
@@ -93,6 +93,13 @@ paths:
           required: true
           schema:
             type: string
+        - name: recursive
+          in: query
+          required: false
+          description: Recursively delete all files and subdirectories inside a folder under /sd/gcodes/
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Deleted successfully

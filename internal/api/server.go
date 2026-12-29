@@ -256,7 +256,8 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteFile(w http.ResponseWriter, r *http.Request) {
 	rawPath := r.URL.Query().Get("path")
-	if err := s.mgr.DeleteGcode(rawPath); err != nil {
+	recursive := r.URL.Query().Get("recursive") == "true" || r.URL.Query().Get("recursive") == "1"
+	if err := s.mgr.DeleteGcodeRecursive(rawPath, recursive); err != nil {
 		writeDomainError(w, err)
 		return
 	}
