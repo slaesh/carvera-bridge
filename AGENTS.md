@@ -39,4 +39,3 @@ Guidance for developers and AI agents working on `carvera-bridge`.
 - `make generate` — regenerate Go DTOs from `openapi/openapi.yaml`
 - `make build` — build static `CGO_ENABLED=0` binary
 - `make docker` — build minimal `FROM scratch` Docker image
-- Custom firmware build, upload, MD5 verification, and flashing runbook: [docs/FIRMWARE_FLASHING.md](docs/FIRMWARE_FLASHING.md)
