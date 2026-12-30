@@ -739,6 +739,8 @@ func writeDomainError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, machine.ErrForbiddenPath), errors.Is(err, machine.ErrForbiddenMDI):
 		writeError(w, http.StatusForbidden, "forbidden", err.Error())
+	case errors.Is(err, machine.ErrMachineInHold):
+		writeError(w, http.StatusConflict, "machine_in_hold", err.Error())
 	case errors.Is(err, machine.ErrBusyRelay), errors.Is(err, machine.ErrBusyXfer):
 		writeError(w, http.StatusConflict, "conflict", err.Error())
 	case errors.Is(err, machine.ErrNotConn):

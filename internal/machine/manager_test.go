@@ -177,3 +177,63 @@ func TestBackupStoreLifecycleAndErrors(t *testing.T) {
 	}
 	t.Fatalf("backup %s did not complete in time", rec.ID)
 }
+
+func TestManagerHoldGuardAndPriorityRealtime(t *testing.T) {
+	mk, mgr := newMockManager(t, true)
+
+	// SendRealtime ('!' / '~') must bypass opMu immediately even while another op holds it.
+	mgr.opMu.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- mgr.SendRealtime('!')
+	}()
+	select {
+	case err := <-done:
+		mgr.opMu.Unlock()
+		if err != nil {
+			t.Fatalf("SendRealtime('!') while opMu locked failed: %v", err)
+		}
+	case <-time.After(500 * time.Millisecond):
+		mgr.opMu.Unlock()
+		t.Fatal("SendRealtime('!') blocked on opMu")
+	}
+
+	// Poll status so Manager observes Hold state from mock.
+	if err := mgr.PollStatus(); err != nil {
+		t.Fatalf("PollStatus: %v", err)
+	}
+	if mk.State() != "Hold" || !mgr.isHeld() {
+		t.Fatalf("expected Hold state, mock=%s held=%v", mk.State(), mgr.isHeld())
+	}
+
+	// Non-diagnostic commands fail fast with ErrMachineInHold.
+	if _, _, err := mgr.ListFiles("/sd/gcodes"); !errors.Is(err, ErrMachineInHold) {
+		t.Fatalf("expected ErrMachineInHold for ListFiles, got %v", err)
+	}
+	if _, _, _, _, err := mgr.UploadGcode("test.nc", []byte("G0 X0\n"), false); !errors.Is(err, ErrMachineInHold) {
+		t.Fatalf("expected ErrMachineInHold for UploadGcode, got %v", err)
+	}
+	if err := mgr.DeleteGcode("/sd/gcodes/test.nc"); !errors.Is(err, ErrMachineInHold) {
+		t.Fatalf("expected ErrMachineInHold for DeleteGcode, got %v", err)
+	}
+	if err := mgr.MakeDir("/sd/gcodes/sub"); !errors.Is(err, ErrMachineInHold) {
+		t.Fatalf("expected ErrMachineInHold for MakeDir, got %v", err)
+	}
+	if err := mgr.PlayJob("/sd/gcodes/test.nc", false); !errors.Is(err, ErrMachineInHold) {
+		t.Fatalf("expected ErrMachineInHold for PlayJob, got %v", err)
+	}
+	if _, err := mgr.SendMDI("echo hi"); !errors.Is(err, ErrMachineInHold) {
+		t.Fatalf("expected ErrMachineInHold for SendMDI(echo), got %v", err)
+	}
+
+	// Resume ('~') succeeds and clears Hold.
+	if err := mgr.SendRealtime('~'); err != nil {
+		t.Fatalf("SendRealtime('~'): %v", err)
+	}
+	if err := mgr.PollStatus(); err != nil {
+		t.Fatalf("PollStatus after resume: %v", err)
+	}
+	if mgr.isHeld() {
+		t.Fatalf("expected Hold cleared after resume")
+	}
+}

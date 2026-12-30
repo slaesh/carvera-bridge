@@ -695,7 +695,7 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorEnvelope"
     ConflictResponse:
-      description: Transport currently owned by TCP controller relay or busy transfer
+      description: Transport currently owned by TCP controller relay, busy transfer, or machine paused in Hold (code `machine_in_hold`)
       content:
         application/json:
           schema:

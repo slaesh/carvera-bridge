@@ -30,9 +30,10 @@ const (
 )
 
 var (
-	ErrBusyRelay   = errors.New("transport owned by controller relay")
-	ErrBusyXfer    = errors.New("transport busy with file transfer")
-	ErrNotConn     = errors.New("machine not connected")
+	ErrBusyRelay     = errors.New("transport owned by controller relay")
+	ErrBusyXfer      = errors.New("transport busy with file transfer")
+	ErrNotConn       = errors.New("machine not connected")
+	ErrMachineInHold = errors.New("machine is in Hold (paused); resume (~) or abort (0x18) first")
 )
 
 type FileEntry struct {
@@ -208,10 +209,16 @@ func (m *Manager) Connect(ctx context.Context) error {
 		m.flushOnConnectLocked(cfg.ConnectFlushCount)
 	}
 
-	if lines, err := m.execCommandLocked("version", 1200*time.Millisecond); err == nil && len(lines) > 0 {
-		m.mu.Lock()
-		m.fwVer = strings.TrimSpace(strings.TrimPrefix(lines[0], "version ="))
-		m.mu.Unlock()
+	if lines, err := m.execCommandLocked("version", 1200*time.Millisecond); err == nil {
+		for _, line := range lines {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(strings.ToLower(trimmed), "version =") {
+				m.mu.Lock()
+				m.fwVer = strings.TrimSpace(trimmed[len("version ="):])
+				m.mu.Unlock()
+				break
+			}
+		}
 	}
 	m.pollDiagnoseLocked()
 
@@ -219,9 +226,10 @@ func (m *Manager) Connect(ctx context.Context) error {
 	targetBaud := m.targetBaud
 	m.mu.Unlock()
 	if targetBaud > 0 {
+		oldBaud := m.CurrentBaud()
 		if err := m.negotiateBaudLocked(targetBaud); err != nil {
 			log.Printf("serial baud upgrade to %d skipped (%v); staying at %d", targetBaud, err, m.CurrentBaud())
-		} else if bs, ok := m.tr.(transport.BaudSwitcher); ok {
+		} else if bs, ok := m.tr.(transport.BaudSwitcher); ok && bs.Baud() != oldBaud {
 			log.Printf("serial baud upgraded to %d", bs.Baud())
 		}
 	}
@@ -338,6 +346,27 @@ func (m *Manager) checkWritable() error {
 		return ErrBusyXfer
 	}
 	return nil
+}
+
+func (m *Manager) isHeld() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.status != nil && strings.EqualFold(m.status.State, "Hold")
+}
+
+func (m *Manager) checkNotHeld() error {
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	if m.isHeld() {
+		return ErrMachineInHold
+	}
+	return nil
+}
+
+func isAllowedDuringHoldMDI(cmd string) bool {
+	upper := strings.ToUpper(strings.TrimSpace(cmd))
+	return upper == "DIAGNOSE" || upper == "M999" || upper == "$X"
 }
 
 // flushOnConnectLocked clears stale error/buffer bytes after connect (inspired by carve-control c028487).
@@ -511,9 +540,10 @@ func (m *Manager) SendRealtime(ch byte) error {
 	if err := m.checkWritable(); err != nil {
 		return err
 	}
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-	_, err := m.tr.Write(m.session.EncodeRealtime(ch))
+	m.mu.Lock()
+	frame := m.session.EncodeRealtime(ch)
+	m.mu.Unlock()
+	_, err := m.tr.Write(frame)
 	return err
 }
 
@@ -557,6 +587,9 @@ func (m *Manager) SendMDI(cmd string) ([]string, error) {
 	if err := m.checkWritable(); err != nil {
 		return nil, err
 	}
+	if !isAllowedDuringHoldMDI(cmd) && m.isHeld() {
+		return nil, ErrMachineInHold
+	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	lines, err := m.execCommandLocked(cmd, 1500*time.Millisecond)
@@ -581,7 +614,7 @@ func (m *Manager) listFilesInternal(dir string, includeHidden bool) ([]FileEntry
 	if err != nil {
 		return nil, "", err
 	}
-	if err := m.checkWritable(); err != nil {
+	if err := m.checkNotHeld(); err != nil {
 		return nil, "", err
 	}
 	m.opMu.Lock()
@@ -635,7 +668,7 @@ func (m *Manager) UploadGcodeWithProgress(
 	if err != nil {
 		return "", "", false, 0, err
 	}
-	if err := m.checkWritable(); err != nil {
+	if err := m.checkNotHeld(); err != nil {
 		return target, "", false, 0, err
 	}
 	t0 := time.Now()
@@ -688,7 +721,7 @@ func (m *Manager) DownloadFileIfModified(rawPath, ifMatchMD5 string) ([]byte, st
 	if err != nil {
 		return nil, "", err
 	}
-	if err := m.checkWritable(); err != nil {
+	if err := m.checkNotHeld(); err != nil {
 		return nil, "", err
 	}
 	m.opMu.Lock()
@@ -763,7 +796,7 @@ func (m *Manager) DeleteGcodeRecursive(rawPath string, recursive bool) error {
 	if clean == "/sd/gcodes" {
 		return fmt.Errorf("%w: refusing to delete /sd/gcodes root", ErrForbiddenPath)
 	}
-	if err := m.checkWritable(); err != nil {
+	if err := m.checkNotHeld(); err != nil {
 		return err
 	}
 	if recursive {
@@ -932,7 +965,7 @@ func (m *Manager) MakeDir(rawPath string) error {
 	if err != nil {
 		return err
 	}
-	if err := m.checkWritable(); err != nil {
+	if err := m.checkNotHeld(); err != nil {
 		return err
 	}
 	cmd := "mkdir " + protocol.EscapePath(clean)
@@ -951,7 +984,7 @@ func (m *Manager) PlayJob(rawPath string, ocodes bool) error {
 	if err != nil {
 		return err
 	}
-	if err := m.checkWritable(); err != nil {
+	if err := m.checkNotHeld(); err != nil {
 		return err
 	}
 	cmd := "play " + protocol.EscapePath(clean)
@@ -1140,8 +1173,8 @@ func (m *Manager) execLoadCommandLocked(cmd string, wait time.Duration) ([]strin
 		return lines, nil
 	}
 	// Auto-recovery: if the firmware returned zero bytes (e.g. stale parser state right after XMODEM),
-	// flush with echo + reset decoder and retry once transparently.
-	if totalBytes == 0 && chunks == 0 && !sawEOF && !sawErr {
+	// flush with echo + reset decoder and retry once transparently (never while paused in Hold).
+	if totalBytes == 0 && chunks == 0 && !sawEOF && !sawErr && !m.isHeld() {
 		m.Logf("warn", "load %q returned 0 bytes; running echo-flush auto-recovery and retrying once", cmd)
 		m.flushOnConnectLocked(2)
 		lines, _, _, _, _, err = m.runLoadOnceLocked(cmd, wait)
