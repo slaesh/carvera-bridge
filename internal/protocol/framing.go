@@ -188,3 +188,54 @@ func EscapePath(path string) string {
 	normalized = strings.ReplaceAll(normalized, " ", "\x01")
 	return EscapeCommand(normalized)
 }
+
+// IsLoadCommand returns true for Makera shell commands whose responses are framed
+// as PTYPE_LOAD_INFO (0x83) chunks terminated by PTYPE_LOAD_FINISH (0x84) / PTYPE_LOAD_ERROR (0x85).
+func IsLoadCommand(cmd string) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(cmd))
+	if trimmed == "" {
+		return false
+	}
+	first := trimmed
+	if idx := strings.IndexAny(trimmed, " \t"); idx >= 0 {
+		first = trimmed[:idx]
+	}
+	switch first {
+	case "ls", "config-get-all":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsBaudCommand returns true for runtime `baud ...` commands.
+func IsBaudCommand(cmd string) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(cmd))
+	return trimmed == "baud" || strings.HasPrefix(trimmed, "baud ")
+}
+
+// IsDiagnoseCommand returns true for text `diagnose` requests.
+func IsDiagnoseCommand(cmd string) bool {
+	return strings.TrimSpace(strings.ToLower(cmd)) == "diagnose"
+}
+
+// IsTransferStartType returns true for Makera frame types that initiate an exclusive
+// stateful binary transfer session (file, config, factory, streamed play/goto).
+func IsTransferStartType(ptype byte) bool {
+	switch ptype {
+	case PTypeFileStart, 0xD1, 0xE1, 0xF1, 0xF6:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsTransferEndType returns true for Makera frame types that terminate a binary transfer session.
+func IsTransferEndType(ptype byte) bool {
+	switch ptype {
+	case PTypeFileEnd, PTypeFileCan, 0xD4, 0xD5, 0xE4, 0xE5, 0xF4, 0xF5:
+		return true
+	default:
+		return false
+	}
+}

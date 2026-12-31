@@ -76,8 +76,13 @@ type Manager struct {
 	fwVer                 string
 	cachedAnchors         *AnchorsInfo
 	status                *protocol.MachineStatus
+	statusRawFrame        []byte
 	parserState           *protocol.ParserState
 	diagnoseState         *protocol.DiagnoseState
+	diagRawFrame          []byte
+	featureOverrides      map[string]FeatureOverride
+	multiplexRelayEnabled bool
+	normalInfoSubs        map[chan []byte]struct{}
 	idlePollCounter       int
 	consecutivePollMisses int
 	updatedAt             time.Time
@@ -96,9 +101,10 @@ func NewManager(tr transport.Transport, safeMode bool) *Manager {
 		safeMode:     safeMode,
 		settings:     st,
 		logs:         logs,
-		session:      protocol.NewSession(protocol.ProtoMakera),
-		relaySession: protocol.NewSession(protocol.ProtoMakera),
-		owner:        OwnerBridge,
+		session:        protocol.NewSession(protocol.ProtoMakera),
+		relaySession:   protocol.NewSession(protocol.ProtoMakera),
+		owner:          OwnerBridge,
+		normalInfoSubs: make(map[chan []byte]struct{}),
 	}
 }
 
@@ -320,6 +326,7 @@ func (m *Manager) verifyStatusAtCurrentBaudLocked() bool {
 			if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
 				m.mu.Lock()
 				m.status = &st
+				m.statusRawFrame = protocol.BuildFrame(protocol.PTypeStatusRes, []byte(msg.Text+"\r\n"))
 				m.updatedAt = time.Now().UTC()
 				m.mu.Unlock()
 				return true
@@ -443,6 +450,7 @@ func (m *Manager) PollStatus() error {
 					st.Diagnose = &ds
 				}
 				m.status = &st
+				m.statusRawFrame = protocol.BuildFrame(protocol.PTypeStatusRes, []byte(msg.Text+"\r\n"))
 				m.updatedAt = time.Now().UTC()
 				m.consecutivePollMisses = 0
 				polledState = st.State
@@ -587,6 +595,7 @@ func (m *Manager) pollDiagnoseLocked() {
 		if ds, derr := protocol.ParseDiagnoseReport(l); derr == nil {
 			m.mu.Lock()
 			m.diagnoseState = &ds
+			m.diagRawFrame = protocol.BuildFrame(protocol.PTypeDiagRes, []byte(l+"\r\n"))
 			if m.status != nil {
 				cp := ds
 				m.status.Diagnose = &cp
@@ -1121,6 +1130,7 @@ func (m *Manager) ObserveRelayBytes(data []byte) {
 			if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
 				m.mu.Lock()
 				m.status = &st
+				m.statusRawFrame = protocol.BuildFrame(protocol.PTypeStatusRes, []byte(msg.Text+"\r\n"))
 				m.updatedAt = time.Now().UTC()
 				cb := m.onStatus
 				m.mu.Unlock()

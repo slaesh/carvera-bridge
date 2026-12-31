@@ -1,0 +1,150 @@
+package relay_test
+
+import (
+	"context"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/slaesh/carvera-bridge/internal/machine"
+	"github.com/slaesh/carvera-bridge/internal/mock"
+	"github.com/slaesh/carvera-bridge/internal/protocol"
+	"github.com/slaesh/carvera-bridge/internal/relay"
+	"github.com/slaesh/carvera-bridge/internal/transport"
+)
+
+func readFrameWithTimeout(t *testing.T, conn net.Conn, dec *protocol.FrameDecoder, wantType byte, timeout time.Duration) protocol.Frame {
+	t.Helper()
+	buf := make([]byte, 4096)
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		n, err := conn.Read(buf)
+		if n > 0 {
+			for _, f := range dec.Feed(buf[:n]) {
+				if f.Type == wantType {
+					return f
+				}
+			}
+		}
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				continue
+			}
+			t.Fatalf("read error waiting for frame 0x%02X: %v", wantType, err)
+		}
+	}
+	t.Fatalf("timed out waiting for frame 0x%02X", wantType)
+	return protocol.Frame{}
+}
+
+func TestMultiplexRelayTwoControllersAndREST(t *testing.T) {
+	mk, err := mock.StartCarveraServer("2.3.1c-ctrlprio")
+	if err != nil {
+		t.Fatalf("start mock: %v", err)
+	}
+	defer mk.Close()
+
+	tr := transport.NewTCPTransport("tcp://" + mk.Addr())
+	mgr := machine.NewManager(tr, true)
+	if err := mgr.Connect(context.Background()); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer mgr.Close()
+	if err := mgr.PollStatus(); err != nil {
+		t.Fatalf("initial PollStatus: %v", err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	srv := relay.NewServer(mgr, addr, "TestMux", "", 0)
+	srv.SetMode(relay.ModeMultiplex, 2)
+	if srv.Mode() != relay.ModeMultiplex {
+		t.Fatalf("expected multiplex mode, got %s", srv.Mode())
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = srv.Run(ctx)
+	}()
+
+	dial := func() net.Conn {
+		var c net.Conn
+		var derr error
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			c, derr = net.DialTimeout("tcp", addr, 100*time.Millisecond)
+			if derr == nil {
+				return c
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("dial failed: %v", derr)
+		return nil
+	}
+
+	c1 := dial()
+	defer c1.Close()
+	c2 := dial()
+	defer c2.Close()
+
+	// Wait for both clients to register.
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) && srv.ClientCount() < 2 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srv.ClientCount() != 2 {
+		t.Fatalf("expected 2 concurrent clients, got %d", srv.ClientCount())
+	}
+	// Ownership remains OwnerBridge (REST writes stay allowed!).
+	if mgr.Snapshot().Owner != machine.OwnerBridge {
+		t.Fatalf("expected OwnerBridge in multiplex mode, got %s", mgr.Snapshot().Owner)
+	}
+
+	// Third client exceeds maxClients=2 and must be rejected.
+	c3 := dial()
+	_ = c3.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	tmp := make([]byte, 16)
+	if _, rerr := c3.Read(tmp); rerr == nil {
+		t.Fatalf("expected 3rd client to be rejected when maxClients=2")
+	}
+	_ = c3.Close()
+
+	// Both clients send raw ASCII `echo echo\n` handshake (must be ignored silently).
+	_, _ = c1.Write([]byte("echo echo\n"))
+	_, _ = c2.Write([]byte("echo echo\n"))
+
+	// Both clients poll `?` concurrently and receive cached 0x81 status frames.
+	dec1 := protocol.NewFrameDecoder()
+	dec2 := protocol.NewFrameDecoder()
+	qFrame := protocol.BuildFrame(protocol.PTypeCtrlSingle, []byte("?"))
+	_, _ = c1.Write(qFrame)
+	_, _ = c2.Write(qFrame)
+	st1 := readFrameWithTimeout(t, c1, dec1, protocol.PTypeStatusRes, 2*time.Second)
+	st2 := readFrameWithTimeout(t, c2, dec2, protocol.PTypeStatusRes, 2*time.Second)
+	if !strings.Contains(string(st1.Payload), "<") || !strings.Contains(string(st2.Payload), "<") {
+		t.Fatalf("expected valid status payloads, got %q and %q", st1.Payload, st2.Payload)
+	}
+
+	// Controller #1 sends `baud 1500000` -> answered locally with 0x90 "ok".
+	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeCtrlMulti, []byte("baud 1500000")))
+	okFrame := readFrameWithTimeout(t, c1, dec1, protocol.PTypeNormalInfo, 2*time.Second)
+	if !strings.Contains(strings.ToLower(string(okFrame.Payload)), "ok") {
+		t.Fatalf("expected local ok for baud, got %q", okFrame.Payload)
+	}
+
+	// REST API stays usable concurrently without 409!
+	if _, err := mgr.SendMDI("version"); err != nil {
+		t.Fatalf("expected REST SendMDI to succeed with 2 multiplex controllers connected, got %v", err)
+	}
+
+	// Controller #1 runs `ls -e -s /sd/gcodes` -> gets PTYPE_LOAD_FINISH (0x84).
+	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeCtrlMulti, []byte("ls -e -s /sd/gcodes")))
+	_ = readFrameWithTimeout(t, c1, dec1, protocol.PTypeLoadFinish, 3*time.Second)
+}

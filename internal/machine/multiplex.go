@@ -1,0 +1,268 @@
+package machine
+
+import (
+	"time"
+
+	"github.com/slaesh/carvera-bridge/internal/protocol"
+	"github.com/slaesh/carvera-bridge/internal/transport"
+)
+
+// SetFeatureOverrides sets explicit ENV/CLI feature overrides (e.g. from CARVERA_FEATURES).
+func (m *Manager) SetFeatureOverrides(overrides map[string]FeatureOverride) {
+	m.mu.Lock()
+	m.featureOverrides = overrides
+	m.mu.Unlock()
+}
+
+// SetMultiplexRelayEnabled records whether the relay server runs in multiplex mode.
+func (m *Manager) SetMultiplexRelayEnabled(enabled bool) {
+	m.mu.Lock()
+	m.multiplexRelayEnabled = enabled
+	m.mu.Unlock()
+}
+
+// Features evaluates the active feature-flag matrix for the connected firmware and overrides.
+func (m *Manager) Features() map[string]FeatureStatus {
+	m.mu.Lock()
+	fw := m.fwVer
+	ov := m.featureOverrides
+	mux := m.multiplexRelayEnabled
+	m.mu.Unlock()
+	return EvaluateFeatures(fw, ov, mux)
+}
+
+// FeatureEnabled is a convenience helper returning whether a named feature flag is active.
+func (m *Manager) FeatureEnabled(name string) bool {
+	return m.Features()[name].Enabled
+}
+
+// SubscribeNormalInfo registers a channel receiving raw PTYPE_NORMAL_INFO (0x90) frames
+// broadcast to multiplexed relay clients.
+func (m *Manager) SubscribeNormalInfo() (<-chan []byte, func()) {
+	ch := make(chan []byte, 32)
+	m.mu.Lock()
+	if m.normalInfoSubs == nil {
+		m.normalInfoSubs = make(map[chan []byte]struct{})
+	}
+	m.normalInfoSubs[ch] = struct{}{}
+	m.mu.Unlock()
+	unsub := func() {
+		m.mu.Lock()
+		if _, ok := m.normalInfoSubs[ch]; ok {
+			delete(m.normalInfoSubs, ch)
+			close(ch)
+		}
+		m.mu.Unlock()
+	}
+	return ch, unsub
+}
+
+func (m *Manager) broadcastNormalInfo(rawFrame []byte) {
+	cp := make([]byte, len(rawFrame))
+	copy(cp, rawFrame)
+	m.mu.Lock()
+	for ch := range m.normalInfoSubs {
+		select {
+		case ch <- cp:
+		default:
+			// Drop on slow consumer so other clients and the bridge never stall.
+		}
+	}
+	m.mu.Unlock()
+}
+
+// CachedStatusFrame returns the latest raw PTYPE_STATUS_RES (0x81) frame from cache.
+// If no frame is cached yet and the bridge owns the transport, it triggers a single poll.
+func (m *Manager) CachedStatusFrame() ([]byte, error) {
+	m.mu.Lock()
+	frame := m.statusRawFrame
+	m.mu.Unlock()
+	if len(frame) > 0 {
+		out := make([]byte, len(frame))
+		copy(out, frame)
+		return out, nil
+	}
+	if err := m.PollStatus(); err != nil {
+		return nil, err
+	}
+	m.mu.Lock()
+	frame = m.statusRawFrame
+	m.mu.Unlock()
+	if len(frame) == 0 {
+		return nil, ErrNotConn
+	}
+	out := make([]byte, len(frame))
+	copy(out, frame)
+	return out, nil
+}
+
+// CachedDiagnoseFrame returns the latest raw PTYPE_DIAG_RES (0x82) frame from cache.
+// If no frame is cached yet and the bridge owns the transport, it triggers a single diagnose poll.
+func (m *Manager) CachedDiagnoseFrame() ([]byte, error) {
+	m.mu.Lock()
+	frame := m.diagRawFrame
+	m.mu.Unlock()
+	if len(frame) > 0 {
+		out := make([]byte, len(frame))
+		copy(out, frame)
+		return out, nil
+	}
+	if m.opMu.TryLock() {
+		m.pollDiagnoseLocked()
+		m.opMu.Unlock()
+	}
+	m.mu.Lock()
+	frame = m.diagRawFrame
+	m.mu.Unlock()
+	if len(frame) == 0 {
+		return nil, ErrNotConn
+	}
+	out := make([]byte, len(frame))
+	copy(out, frame)
+	return out, nil
+}
+
+// RelayRealtime writes a single-byte realtime control frame (0xA1: !, ~, 0x18, 0x19, 0x1A)
+// directly to the transport, bypassing opMu so E-Stop/Pause/Resume never stall.
+func (m *Manager) RelayRealtime(ctrl byte) error {
+	m.mu.Lock()
+	conn := m.connected
+	owner := m.owner
+	frame := m.session.EncodeRealtime(ctrl)
+	m.mu.Unlock()
+	if !conn {
+		return ErrNotConn
+	}
+	if owner == OwnerRelay {
+		return ErrBusyRelay
+	}
+	_, err := m.tr.Write(frame)
+	return err
+}
+
+// RelayLoadCommand forwards a raw Makera load command frame (ls, config-get-all) under opMu
+// and collects raw 0x83..0x85 response frames for the requesting relay client.
+func (m *Manager) RelayLoadCommand(rawFrame []byte, timeout time.Duration) ([][]byte, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if _, err := m.tr.Write(rawFrame); err != nil {
+		return nil, err
+	}
+	dec := protocol.NewFrameDecoder()
+	buf := make([]byte, 8192)
+	deadline := time.Now().Add(timeout)
+	var out [][]byte
+	for time.Now().Before(deadline) {
+		_ = m.tr.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		n, err := m.tr.Read(buf)
+		if n > 0 {
+			for _, f := range dec.Feed(buf[:n]) {
+				raw := protocol.BuildFrame(f.Type, f.Payload)
+				switch f.Type {
+				case protocol.PTypeLoadInfo:
+					out = append(out, raw)
+				case protocol.PTypeLoadFinish, protocol.PTypeLoadError:
+					out = append(out, raw)
+					return out, nil
+				case protocol.PTypeNormalInfo:
+					m.broadcastNormalInfo(raw)
+				case protocol.PTypeStatusRes:
+					m.mu.Lock()
+					m.statusRawFrame = raw
+					m.mu.Unlock()
+				case protocol.PTypeDiagRes:
+					m.mu.Lock()
+					m.diagRawFrame = raw
+					m.mu.Unlock()
+				}
+			}
+		}
+		if err != nil {
+			continue
+		}
+	}
+	return out, nil
+}
+
+// RelayMultiCommand forwards a raw PTYPE_CTRL_MULTI frame under opMu and broadcasts
+// any 0x90 responses received during the short read window to all subscribed relay clients.
+func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	if _, err := m.tr.Write(rawFrame); err != nil {
+		return err
+	}
+	dec := protocol.NewFrameDecoder()
+	buf := make([]byte, 4096)
+	deadline := time.Now().Add(wait)
+	for time.Now().Before(deadline) {
+		_ = m.tr.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+		n, err := m.tr.Read(buf)
+		if n > 0 {
+			for _, f := range dec.Feed(buf[:n]) {
+				raw := protocol.BuildFrame(f.Type, f.Payload)
+				switch f.Type {
+				case protocol.PTypeNormalInfo:
+					m.broadcastNormalInfo(raw)
+				case protocol.PTypeStatusRes:
+					m.mu.Lock()
+					m.statusRawFrame = raw
+					m.mu.Unlock()
+				case protocol.PTypeDiagRes:
+					m.mu.Lock()
+					m.diagRawFrame = raw
+					m.mu.Unlock()
+				}
+			}
+		}
+		if err != nil {
+			continue
+		}
+	}
+	return nil
+}
+
+// AcquireForTransfer reserves OwnerTransfer exclusively for a stateful binary session
+// (file/config/factory/streamed play) initiated by a multiplexed relay client.
+func (m *Manager) AcquireForTransfer() (transport.Transport, func(), error) {
+	m.mu.Lock()
+	if !m.connected {
+		m.mu.Unlock()
+		return nil, nil, ErrNotConn
+	}
+	if m.owner == OwnerRelay {
+		m.mu.Unlock()
+		return nil, nil, ErrBusyRelay
+	}
+	if m.owner == OwnerTransfer {
+		m.mu.Unlock()
+		return nil, nil, ErrBusyXfer
+	}
+	m.owner = OwnerTransfer
+	m.mu.Unlock()
+
+	m.opMu.Lock()
+	released := false
+	release := func() {
+		m.mu.Lock()
+		if !released {
+			released = true
+			if m.owner == OwnerTransfer {
+				m.owner = OwnerBridge
+			}
+			m.mu.Unlock()
+			m.opMu.Unlock()
+			return
+		}
+		m.mu.Unlock()
+	}
+	return m.tr, release, nil
+}
