@@ -189,9 +189,15 @@ func (m *Manager) RelayLoadCommand(rawFrame []byte, timeout time.Duration) ([][]
 	if err := m.checkWritable(); err != nil {
 		return nil, err
 	}
+	if err := m.checkNotHeld(); err != nil {
+		return nil, err
+	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	if err := m.checkNotHeld(); err != nil {
 		return nil, err
 	}
 
@@ -266,7 +272,11 @@ func (m *Manager) RelayConfigStreamCommand(rawFrame []byte, timeout time.Duratio
 		if sawLines {
 			step = 120 * time.Millisecond
 		}
-		_ = m.tr.SetReadDeadline(time.Now().Add(step))
+		readDL := time.Now().Add(step)
+		if readDL.After(idleDeadline) {
+			readDL = idleDeadline
+		}
+		_ = m.tr.SetReadDeadline(readDL)
 		n, err := m.tr.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
@@ -305,7 +315,7 @@ func (m *Manager) RelayConfigStreamCommand(rawFrame []byte, timeout time.Duratio
 		}
 		if err != nil {
 			if isTimeoutErr(err) {
-				if sawLines {
+				if sawLines && !time.Now().Before(idleDeadline) {
 					return out, nil
 				}
 				continue
@@ -332,13 +342,11 @@ func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 	if _, err := m.tr.Write(rawFrame); err != nil {
 		return err
 	}
-	// Invalidate cached diagnose frame when a relay client toggles peripherals (M821, M801, M7, M321, ...).
+	wasPeripheralToggle := false
 	cmdDec := protocol.NewFrameDecoder()
 	for _, cf := range cmdDec.Feed(rawFrame) {
 		if cf.Type == protocol.PTypeCtrlMulti && isPeripheralToggleCmd(strings.TrimSpace(string(cf.Payload))) {
-			m.mu.Lock()
-			m.diagRawFrame = nil
-			m.mu.Unlock()
+			wasPeripheralToggle = true
 			break
 		}
 	}
@@ -352,7 +360,11 @@ func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 		if sawReply {
 			step = 35 * time.Millisecond
 		}
-		_ = m.tr.SetReadDeadline(time.Now().Add(step))
+		readDL := time.Now().Add(step)
+		if readDL.After(idleDeadline) {
+			readDL = idleDeadline
+		}
+		_ = m.tr.SetReadDeadline(readDL)
 		n, err := m.tr.Read(buf)
 		if n > 0 {
 			for _, f := range dec.Feed(buf[:n]) {
@@ -380,13 +392,16 @@ func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 		}
 		if err != nil {
 			if isTimeoutErr(err) {
-				if sawReply {
-					return nil
+				if sawReply && !time.Now().Before(idleDeadline) {
+					break
 				}
 				continue
 			}
 			return err
 		}
+	}
+	if wasPeripheralToggle {
+		m.pollDiagnoseLocked()
 	}
 	return nil
 }

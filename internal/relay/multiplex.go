@@ -56,6 +56,7 @@ type muxSession struct {
 	xferMu       sync.Mutex
 	xfer         *transferSession
 	releasing    chan struct{}
+	closed       bool
 }
 
 func (s *Server) handleMultiplexClient(conn net.Conn) {
@@ -95,22 +96,24 @@ func (m *muxSession) writeRaw(data []byte) error {
 func (m *muxSession) run() {
 	infoCh, unsub := m.srv.mgr.SubscribeNormalInfo()
 	stopCh := make(chan struct{})
-	cmdCh := make(chan queuedCmd, 32)
+	cmdCh := make(chan queuedCmd, 64)
 	workerDone := make(chan struct{})
 	infoDone := make(chan struct{})
 
 	go m.forwardNormalInfo(infoCh, stopCh, infoDone)
 	go m.commandWorker(cmdCh, stopCh, workerDone)
 
-	// Single ordered teardown (avoids LIFO defer deadlock):
+	// Single ordered teardown (avoids LIFO defer deadlock and startTransfer leak):
 	// 1. Signal workers to stop
-	// 2. End any active transfer (releases opMu so commandWorker cannot stay blocked)
+	// 2. Mark session closed and end any active transfer (unblocks commandWorker on opMu)
 	// 3. Wait for both goroutines to exit
-	// 4. Unsubscribe from normal-info broadcasts
+	// 4. End any transfer that could have raced into completion (defense-in-depth)
+	// 5. Unsubscribe from normal-info broadcasts
 	defer func() {
 		close(stopCh)
-		m.endTransfer()
+		m.markClosedAndEndTransfer()
 		<-workerDone
+		m.endTransfer()
 		<-infoDone
 		unsub()
 	}()
@@ -160,12 +163,15 @@ func (m *muxSession) commandWorker(cmdCh <-chan queuedCmd, stopCh <-chan struct{
 		case <-stopCh:
 			return
 		case cmd := <-cmdCh:
+			if m.forwardTransferIfActive(cmd.ptype, cmd.raw) {
+				continue
+			}
 			// If this session's previous transfer is finishing (after client PTYPE_FILE_CAN/END),
 			// wait briefly for it to detach so the follow-up command doesn't hit ErrBusyXfer.
 			m.waitClientDoneTransfer(stopCh)
 			if protocol.IsTransferStartType(cmd.ptype) {
 				m.startTransfer(cmd.ptype, cmd.raw)
-			} else {
+			} else if cmd.ptype == protocol.PTypeCtrlMulti {
 				m.handleCtrlMulti(cmd.payload, cmd.raw)
 			}
 		}
@@ -212,20 +218,16 @@ func (m *muxSession) handleFrame(f protocol.Frame, cmdCh chan<- queuedCmd) {
 		return
 	}
 
-	if m.forwardTransferIfActive(f.Type, raw) {
-		return
-	}
-	if protocol.IsTransferStartType(f.Type) || f.Type == protocol.PTypeCtrlMulti {
-		// Serialize PTYPE_FILE_START and PTYPE_CTRL_MULTI FIFO through cmdCh so
-		// e.g. mkdir + upload never reorder and the reader loop never blocks on opMu.
-		select {
-		case cmdCh <- queuedCmd{ptype: f.Type, payload: f.Payload, raw: raw}:
-		default:
-			if f.Type == protocol.PTypeFileStart {
-				_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeFileCan, []byte("queue full\r\n")))
-			}
-			_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: command queue full\r\n")))
+	// Route all non-realtime frames (PTYPE_CTRL_MULTI, PTYPE_FILE_START, and 0xB1..0xB6)
+	// strictly FIFO through cmdCh so pipelined PTYPE_FILE_MD5 after PTYPE_FILE_START is
+	// never dropped, mkdir + upload never reorder, and the reader loop never blocks on I/O.
+	select {
+	case cmdCh <- queuedCmd{ptype: f.Type, payload: f.Payload, raw: raw}:
+	default:
+		if f.Type == protocol.PTypeFileStart {
+			_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeFileCan, []byte("queue full\r\n")))
 		}
+		_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: command queue full\r\n")))
 	}
 }
 
@@ -289,7 +291,17 @@ func (m *muxSession) handleCtrlMulti(payload, raw []byte) {
 	}
 }
 
+func (m *muxSession) isClosed() bool {
+	m.xferMu.Lock()
+	c := m.closed
+	m.xferMu.Unlock()
+	return c
+}
+
 func (m *muxSession) startTransfer(ptype byte, raw []byte) {
+	if m.isClosed() {
+		return
+	}
 	tr, rel, err := m.srv.mgr.TryAcquireForTransfer()
 	if err != nil {
 		if ptype == protocol.PTypeFileStart {
@@ -306,6 +318,11 @@ func (m *muxSession) startTransfer(ptype byte, raw []byte) {
 		released: make(chan struct{}),
 	}
 	m.xferMu.Lock()
+	if m.closed {
+		m.xferMu.Unlock()
+		rel()
+		return
+	}
 	m.xfer = xs
 	m.inTransfer.Store(true)
 	m.xferMu.Unlock()
@@ -411,6 +428,31 @@ func (m *muxSession) detachAndReleaseTransfer(xs *transferSession) {
 	m.releasing = xs.released
 	m.xferMu.Unlock()
 
+	xs.release()
+	close(xs.released)
+
+	m.xferMu.Lock()
+	if m.releasing == xs.released {
+		m.releasing = nil
+	}
+	m.xferMu.Unlock()
+}
+
+func (m *muxSession) markClosedAndEndTransfer() {
+	m.xferMu.Lock()
+	m.closed = true
+	xs := m.xfer
+	if xs == nil {
+		m.xferMu.Unlock()
+		return
+	}
+	m.xfer = nil
+	m.inTransfer.Store(false)
+	m.releasing = xs.released
+	m.xferMu.Unlock()
+
+	close(xs.stop)
+	<-xs.stopped
 	xs.release()
 	close(xs.released)
 

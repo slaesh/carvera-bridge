@@ -1,6 +1,7 @@
 package relay_test
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"github.com/slaesh/carvera-bridge/internal/protocol"
 	"github.com/slaesh/carvera-bridge/internal/relay"
 	"github.com/slaesh/carvera-bridge/internal/transport"
+	"github.com/slaesh/carvera-bridge/internal/xmodem"
 )
 
 func readFrameWithTimeout(t *testing.T, conn net.Conn, dec *protocol.FrameDecoder, wantType byte, timeout time.Duration) protocol.Frame {
@@ -325,8 +327,114 @@ func TestMultiplexConfigStreamSlidingDeadlineAndTransferRaces(t *testing.T) {
 	// for the cancel teardown and succeed instead of returning ErrBusyXfer.
 	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
 	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeCtrlMulti, []byte("version")))
-	verFrame := readFrameWithTimeout(t, c1, dec1, protocol.PTypeNormalInfo, 3*time.Second)
-	if strings.Contains(strings.ToLower(string(verFrame.Payload)), "busy") {
-		t.Fatalf("expected cancel teardown wait before follow-up cmd, got %q", verFrame.Payload)
+	verDeadline := time.Now().Add(3 * time.Second)
+	gotVersion := false
+	for time.Now().Before(verDeadline) {
+		f := readFrameWithTimeout(t, c1, dec1, protocol.PTypeNormalInfo, time.Until(verDeadline))
+		msg := strings.TrimSpace(string(f.Payload))
+		low := strings.ToLower(msg)
+		if strings.Contains(low, "busy") || strings.Contains(low, "error") {
+			t.Fatalf("expected clean version reply after cancel teardown, got %q", msg)
+		}
+		if strings.Contains(msg, "version = 2.3.1c-ctrlprio") {
+			gotVersion = true
+			break
+		}
+	}
+	if !gotVersion {
+		t.Fatalf("timed out waiting for version reply after cancel teardown")
+	}
+}
+
+func TestMultiplexEndToEndXmodemUploadAndDownload(t *testing.T) {
+	mk, err := mock.StartCarveraServer("2.3.1c-ctrlprio")
+	if err != nil {
+		t.Fatalf("start mock: %v", err)
+	}
+	defer mk.Close()
+
+	tr := transport.NewTCPTransport("tcp://" + mk.Addr())
+	mgr := machine.NewManager(tr, true)
+	if err := mgr.Connect(context.Background()); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer mgr.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	srv := relay.NewServer(mgr, addr, "TestMuxXmodem", "", 0)
+	srv.SetMode(relay.ModeMultiplex, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+
+	var conn net.Conn
+	dl := time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) {
+		if c, derr := net.DialTimeout("tcp", addr, 100*time.Millisecond); derr == nil {
+			conn = c
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if conn == nil {
+		t.Fatalf("dial multiplex relay failed")
+	}
+	defer conn.Close()
+
+	// Upload with real xmodem.SendFramed — pipelines PTYPE_FILE_START + PTYPE_FILE_MD5
+	// back-to-back in the same burst, directly verifying Bug #1 does not occur.
+	payload := bytes.Repeat([]byte("G1 X10 Y20 F500\n"), 80) // > 2 chunks (1280 bytes)
+	if _, err := conn.Write(protocol.BuildFrame(protocol.PTypeFileStart, []byte("upload /sd/gcodes/mux_e2e.nc\n"))); err != nil {
+		t.Fatalf("write upload start: %v", err)
+	}
+	upMD5, err := xmodem.SendFramed(conn, payload, nil)
+	if err != nil {
+		t.Fatalf("xmodem.SendFramed over multiplex relay failed: %v", err)
+	}
+	if upMD5 == "" {
+		t.Fatalf("expected non-empty upload md5")
+	}
+
+	// Ownership must return to OwnerBridge cleanly after upload completes.
+	dl = time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) && mgr.Snapshot().Owner != machine.OwnerBridge {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if mgr.Snapshot().Owner != machine.OwnerBridge {
+		t.Fatalf("expected OwnerBridge after upload, got %s", mgr.Snapshot().Owner)
+	}
+
+	// Download back immediately over the same multiplexed connection.
+	if _, err := conn.Write(protocol.BuildFrame(protocol.PTypeFileStart, []byte("download /sd/gcodes/mux_e2e.nc\n"))); err != nil {
+		t.Fatalf("write download start: %v", err)
+	}
+	var got bytes.Buffer
+	n, downMD5, err := xmodem.RecvFramed(conn, &got, nil)
+	if err != nil {
+		t.Fatalf("xmodem.RecvFramed over multiplex relay failed: %v", err)
+	}
+	if n != len(payload) || !bytes.Equal(got.Bytes(), payload) {
+		t.Fatalf("downloaded payload mismatch: got %d bytes, want %d bytes", n, len(payload))
+	}
+	if downMD5 != upMD5 {
+		t.Fatalf("md5 mismatch: upload=%s download=%s", upMD5, downMD5)
+	}
+	dl = time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) && mgr.Snapshot().Owner != machine.OwnerBridge {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if mgr.Snapshot().Owner != machine.OwnerBridge {
+		t.Fatalf("expected OwnerBridge after download, got %s", mgr.Snapshot().Owner)
+	}
+
+	// REST must stay healthy immediately after upload + download.
+	if _, err := mgr.SendMDI("version"); err != nil {
+		t.Fatalf("expected REST SendMDI to succeed after E2E XMODEM transfers, got %v", err)
 	}
 }
