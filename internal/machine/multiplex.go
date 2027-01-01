@@ -253,9 +253,15 @@ func (m *Manager) RelayConfigStreamCommand(rawFrame []byte, timeout time.Duratio
 	if err := m.checkWritable(); err != nil {
 		return nil, err
 	}
+	if err := m.checkNotHeld(); err != nil {
+		return nil, err
+	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	if err := m.checkNotHeld(); err != nil {
 		return nil, err
 	}
 	if _, err := m.tr.Write(rawFrame); err != nil {
@@ -447,6 +453,11 @@ func (m *Manager) TryAcquireForTransfer() (transport.Transport, func(), error) {
 				m.mu.Unlock()
 				m.opMu.Unlock()
 				return nil, nil, ErrBusyXfer
+			}
+			if m.status != nil && strings.EqualFold(m.status.State, "Hold") {
+				m.mu.Unlock()
+				m.opMu.Unlock()
+				return nil, nil, ErrMachineInHold
 			}
 			m.owner = OwnerTransfer
 			m.mu.Unlock()

@@ -338,6 +338,20 @@ func (m *muxSession) startTransfer(ptype byte, raw []byte) {
 	}
 }
 
+func isTransferDataType(ptype byte) bool {
+	switch ptype {
+	case protocol.PTypeFileMD5,
+		protocol.PTypeFileView,
+		protocol.PTypeFileData,
+		protocol.PTypeFileEnd,
+		protocol.PTypeFileCan,
+		protocol.PTypeFileRetry:
+		return true
+	default:
+		return false
+	}
+}
+
 func (m *muxSession) forwardTransferIfActive(ptype byte, raw []byte) bool {
 	m.xferMu.Lock()
 	xs := m.xfer
@@ -345,9 +359,17 @@ func (m *muxSession) forwardTransferIfActive(ptype byte, raw []byte) bool {
 		m.xferMu.Unlock()
 		return false
 	}
-	if xs.clientDone.Load() && (ptype == protocol.PTypeCtrlMulti || protocol.IsTransferStartType(ptype)) {
+	if !isTransferDataType(ptype) {
+		if xs.clientDone.Load() && (ptype == protocol.PTypeCtrlMulti || protocol.IsTransferStartType(ptype)) {
+			m.xferMu.Unlock()
+			return false
+		}
 		m.xferMu.Unlock()
-		return false
+		if protocol.IsTransferStartType(ptype) {
+			_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeFileCan, []byte("busy\r\n")))
+		}
+		_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: transport busy with file transfer\r\n")))
+		return true
 	}
 	if ptype == protocol.PTypeFileCan {
 		xs.doneAt.CompareAndSwap(0, time.Now().UnixNano())
@@ -357,9 +379,10 @@ func (m *muxSession) forwardTransferIfActive(ptype byte, raw []byte) bool {
 		xs.doneAt.CompareAndSwap(0, time.Now().UnixNano())
 		xs.clientDone.Store(true)
 	}
-	_, err := xs.tr.Write(raw)
+	tr := xs.tr
 	m.xferMu.Unlock()
-	if err != nil {
+
+	if _, err := tr.Write(raw); err != nil {
 		m.endTransfer()
 		_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeFileCan, []byte("transfer write failed\r\n")))
 		_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: transfer write failed\r\n")))
@@ -412,8 +435,8 @@ func (m *muxSession) readTransferLoop(xs *transferSession) {
 				}
 				if time.Since(lastActivity) >= transferIdleTimeout {
 					_, _ = xs.tr.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
-					_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeFileCan, []byte("idle timeout\r\n")))
 					m.detachAndReleaseTransfer(xs)
+					_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeFileCan, []byte("idle timeout\r\n")))
 					return
 				}
 				continue
