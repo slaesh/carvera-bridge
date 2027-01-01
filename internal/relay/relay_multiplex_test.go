@@ -147,4 +147,25 @@ func TestMultiplexRelayTwoControllersAndREST(t *testing.T) {
 	// Controller #1 runs `ls -e -s /sd/gcodes` -> gets PTYPE_LOAD_FINISH (0x84).
 	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeCtrlMulti, []byte("ls -e -s /sd/gcodes")))
 	_ = readFrameWithTimeout(t, c1, dec1, protocol.PTypeLoadFinish, 3*time.Second)
+
+	// Controller #1 runs `md5sum /sd/gcodes/missing.nc` -> routed as load command (0x84 / 0x85).
+	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeCtrlMulti, []byte("md5sum /sd/gcodes/missing.nc")))
+	_ = readFrameWithTimeout(t, c1, dec1, protocol.PTypeLoadFinish, 3*time.Second)
+
+	// Controller #1 triggers a PTYPE_FILE_START download for a missing file -> firmware replies
+	// PTYPE_FILE_CAN (0xB5), which must release OwnerTransfer back to OwnerBridge automatically.
+	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeFileStart, []byte("download /sd/gcodes/does_not_exist.nc\n")))
+	_ = readFrameWithTimeout(t, c1, dec1, protocol.PTypeFileCan, 3*time.Second)
+	dl = time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) && mgr.Snapshot().Owner != machine.OwnerBridge {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if mgr.Snapshot().Owner != machine.OwnerBridge {
+		t.Fatalf("expected OwnerBridge after firmware PTYPE_FILE_CAN, got %s", mgr.Snapshot().Owner)
+	}
+
+	// REST must work again immediately after transfer cancel.
+	if _, err := mgr.SendMDI("version"); err != nil {
+		t.Fatalf("expected REST SendMDI to succeed after transfer cancel, got %v", err)
+	}
 }

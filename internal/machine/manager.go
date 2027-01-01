@@ -252,7 +252,7 @@ func (m *Manager) connectLocked(ctx context.Context, preserveOwner bool) error {
 	m.mu.Lock()
 	targetBaud := m.targetBaud
 	m.mu.Unlock()
-	if targetBaud > 0 {
+	if targetBaud > 0 && !m.isFeatureExplicitlyDisabled(FeatureBaudUpgrade) {
 		oldBaud := m.CurrentBaud()
 		if err := m.negotiateBaudLocked(targetBaud); err != nil {
 			log.Printf("serial baud upgrade to %d skipped (%v); staying at %d", targetBaud, err, m.CurrentBaud())
@@ -437,28 +437,32 @@ func (m *Manager) PollStatus() error {
 	var polledState string
 	sawStatus := false
 	for _, msg := range msgs {
-		if msg.Kind == protocol.MessageLine && strings.Contains(msg.Text, "<") && strings.Contains(msg.Text, ">") {
-			if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
-				sawStatus = true
-				m.mu.Lock()
-				if m.parserState != nil {
-					ps := *m.parserState
-					st.ParserState = &ps
+		if msg.Kind == protocol.MessageLine {
+			if strings.Contains(msg.Text, "<") && strings.Contains(msg.Text, ">") {
+				if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
+					sawStatus = true
+					m.mu.Lock()
+					if m.parserState != nil {
+						ps := *m.parserState
+						st.ParserState = &ps
+					}
+					if m.diagnoseState != nil {
+						ds := *m.diagnoseState
+						st.Diagnose = &ds
+					}
+					m.status = &st
+					m.statusRawFrame = protocol.BuildFrame(protocol.PTypeStatusRes, []byte(msg.Text+"\r\n"))
+					m.updatedAt = time.Now().UTC()
+					m.consecutivePollMisses = 0
+					polledState = st.State
+					cb := m.onStatus
+					m.mu.Unlock()
+					if cb != nil {
+						cb(m.Snapshot())
+					}
 				}
-				if m.diagnoseState != nil {
-					ds := *m.diagnoseState
-					st.Diagnose = &ds
-				}
-				m.status = &st
-				m.statusRawFrame = protocol.BuildFrame(protocol.PTypeStatusRes, []byte(msg.Text+"\r\n"))
-				m.updatedAt = time.Now().UTC()
-				m.consecutivePollMisses = 0
-				polledState = st.State
-				cb := m.onStatus
-				m.mu.Unlock()
-				if cb != nil {
-					cb(m.Snapshot())
-				}
+			} else if strings.TrimSpace(msg.Text) != "" {
+				m.broadcastNormalInfo(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte(msg.Text+"\r\n")))
 			}
 		}
 	}
@@ -650,7 +654,7 @@ func (m *Manager) listFilesInternal(dir string, includeHidden bool) ([]FileEntry
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	lsCmd := "ls -e -s "
-	if includeHidden {
+	if includeHidden && !m.isFeatureExplicitlyDisabled(FeatureLsHidden) {
 		lsCmd = "ls -e -a -s "
 	}
 	lines, err := m.execLoadCommandLocked(lsCmd+protocol.EscapePath(cleanDir), 2500*time.Millisecond)

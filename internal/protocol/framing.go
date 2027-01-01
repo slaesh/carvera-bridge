@@ -20,6 +20,16 @@ const (
 	PTypeFileEnd    byte = 0xB4
 	PTypeFileCan    byte = 0xB5
 	PTypeFileRetry  byte = 0xB6
+	PTypeConfigBeg  byte = 0xD1
+	PTypeConfigEnd  byte = 0xD4
+	PTypeConfigCan  byte = 0xD5
+	PTypeFactBeg    byte = 0xE1
+	PTypeFactEnd    byte = 0xE4
+	PTypeFactCan    byte = 0xE5
+	PTypePlayBeg    byte = 0xF1
+	PTypePlayEnd    byte = 0xF4
+	PTypePlayCan    byte = 0xF5
+	PTypeGotoBeg    byte = 0xF6
 	PTypeStatusRes  byte = 0x81
 	PTypeDiagRes    byte = 0x82
 	PTypeLoadInfo   byte = 0x83
@@ -201,7 +211,7 @@ func IsLoadCommand(cmd string) bool {
 		first = trimmed[:idx]
 	}
 	switch first {
-	case "ls", "config-get-all":
+	case "ls", "md5sum":
 		return true
 	default:
 		return false
@@ -223,7 +233,7 @@ func IsDiagnoseCommand(cmd string) bool {
 // stateful binary transfer session (file, config, factory, streamed play/goto).
 func IsTransferStartType(ptype byte) bool {
 	switch ptype {
-	case PTypeFileStart, 0xD1, 0xE1, 0xF1, 0xF6:
+	case PTypeFileStart, PTypeConfigBeg, PTypeFactBeg, PTypePlayBeg, PTypeGotoBeg:
 		return true
 	default:
 		return false
@@ -233,7 +243,7 @@ func IsTransferStartType(ptype byte) bool {
 // IsTransferEndType returns true for Makera frame types that terminate a binary transfer session.
 func IsTransferEndType(ptype byte) bool {
 	switch ptype {
-	case PTypeFileEnd, PTypeFileCan, 0xD4, 0xD5, 0xE4, 0xE5, 0xF4, 0xF5:
+	case PTypeFileEnd, PTypeFileCan, PTypeConfigEnd, PTypeConfigCan, PTypeFactEnd, PTypeFactCan, PTypePlayEnd, PTypePlayCan:
 		return true
 	default:
 		return false

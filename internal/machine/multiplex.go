@@ -1,11 +1,25 @@
 package machine
 
 import (
+	"errors"
+	"net"
+	"os"
 	"time"
 
 	"github.com/slaesh/carvera-bridge/internal/protocol"
 	"github.com/slaesh/carvera-bridge/internal/transport"
 )
+
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
 
 // SetFeatureOverrides sets explicit ENV/CLI feature overrides (e.g. from CARVERA_FEATURES).
 func (m *Manager) SetFeatureOverrides(overrides map[string]FeatureOverride) {
@@ -34,6 +48,13 @@ func (m *Manager) Features() map[string]FeatureStatus {
 // FeatureEnabled is a convenience helper returning whether a named feature flag is active.
 func (m *Manager) FeatureEnabled(name string) bool {
 	return m.Features()[name].Enabled
+}
+
+func (m *Manager) isFeatureExplicitlyDisabled(name string) bool {
+	m.mu.Lock()
+	ov, ok := m.featureOverrides[name]
+	m.mu.Unlock()
+	return ok && ov == OverrideOff
 }
 
 // SubscribeNormalInfo registers a channel receiving raw PTYPE_NORMAL_INFO (0x90) frames
@@ -107,6 +128,9 @@ func (m *Manager) CachedDiagnoseFrame() ([]byte, error) {
 		copy(out, frame)
 		return out, nil
 	}
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
 	if m.opMu.TryLock() {
 		m.pollDiagnoseLocked()
 		m.opMu.Unlock()
@@ -140,7 +164,7 @@ func (m *Manager) RelayRealtime(ctrl byte) error {
 	return err
 }
 
-// RelayLoadCommand forwards a raw Makera load command frame (ls, config-get-all) under opMu
+// RelayLoadCommand forwards a raw Makera load command frame (ls, md5sum) under opMu
 // and collects raw 0x83..0x85 response frames for the requesting relay client.
 func (m *Manager) RelayLoadCommand(rawFrame []byte, timeout time.Duration) ([][]byte, error) {
 	if err := m.checkWritable(); err != nil {
@@ -182,14 +206,18 @@ func (m *Manager) RelayLoadCommand(rawFrame []byte, timeout time.Duration) ([][]
 			}
 		}
 		if err != nil {
-			continue
+			if isTimeoutErr(err) {
+				continue
+			}
+			return out, err
 		}
 	}
 	return out, nil
 }
 
 // RelayMultiCommand forwards a raw PTYPE_CTRL_MULTI frame under opMu and broadcasts
-// any 0x90 responses received during the short read window to all subscribed relay clients.
+// any 0x90 responses received to all subscribed relay clients, shrinking the tail
+// window promptly once output arrives so interactive commands stay fast.
 func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 	if err := m.checkWritable(); err != nil {
 		return err
@@ -203,15 +231,26 @@ func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 	dec := protocol.NewFrameDecoder()
 	buf := make([]byte, 4096)
 	deadline := time.Now().Add(wait)
+	sawReply := false
 	for time.Now().Before(deadline) {
-		_ = m.tr.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+		step := 80 * time.Millisecond
+		if sawReply {
+			step = 35 * time.Millisecond
+		}
+		_ = m.tr.SetReadDeadline(time.Now().Add(step))
 		n, err := m.tr.Read(buf)
 		if n > 0 {
 			for _, f := range dec.Feed(buf[:n]) {
 				raw := protocol.BuildFrame(f.Type, f.Payload)
 				switch f.Type {
 				case protocol.PTypeNormalInfo:
+					sawReply = true
 					m.broadcastNormalInfo(raw)
+					// Shrink remaining wait once we have received output.
+					tail := time.Now().Add(45 * time.Millisecond)
+					if tail.Before(deadline) {
+						deadline = tail
+					}
 				case protocol.PTypeStatusRes:
 					m.mu.Lock()
 					m.statusRawFrame = raw
@@ -224,45 +263,56 @@ func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 			}
 		}
 		if err != nil {
-			continue
+			if isTimeoutErr(err) {
+				if sawReply {
+					return nil
+				}
+				continue
+			}
+			return err
 		}
 	}
 	return nil
 }
 
-// AcquireForTransfer reserves OwnerTransfer exclusively for a stateful binary session
-// (file/config/factory/streamed play) initiated by a multiplexed relay client.
+// AcquireForTransfer reserves opMu and OwnerTransfer exclusively for a stateful binary
+// session (file/config/factory/streamed play) initiated by a multiplexed relay client.
+// Lock order matches AcquireForRelay: opMu first, then mu.
 func (m *Manager) AcquireForTransfer() (transport.Transport, func(), error) {
+	m.opMu.Lock()
 	m.mu.Lock()
 	if !m.connected {
 		m.mu.Unlock()
+		m.opMu.Unlock()
 		return nil, nil, ErrNotConn
 	}
 	if m.owner == OwnerRelay {
 		m.mu.Unlock()
+		m.opMu.Unlock()
 		return nil, nil, ErrBusyRelay
 	}
 	if m.owner == OwnerTransfer {
 		m.mu.Unlock()
+		m.opMu.Unlock()
 		return nil, nil, ErrBusyXfer
 	}
 	m.owner = OwnerTransfer
 	m.mu.Unlock()
 
-	m.opMu.Lock()
 	released := false
 	release := func() {
 		m.mu.Lock()
-		if !released {
-			released = true
-			if m.owner == OwnerTransfer {
-				m.owner = OwnerBridge
-			}
+		if released {
 			m.mu.Unlock()
-			m.opMu.Unlock()
 			return
 		}
+		released = true
+		if m.owner == OwnerTransfer {
+			m.owner = OwnerBridge
+		}
 		m.mu.Unlock()
+		m.drainAndResetLocked()
+		m.opMu.Unlock()
 	}
 	return m.tr, release, nil
 }

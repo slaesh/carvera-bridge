@@ -1,8 +1,10 @@
 package relay
 
 import (
+	"errors"
 	"log"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,10 +14,29 @@ import (
 	"github.com/slaesh/carvera-bridge/internal/transport"
 )
 
+const transferIdleTimeout = 10 * time.Second
+
+func isTimeoutErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+type queuedCmd struct {
+	payload []byte
+	raw     []byte
+}
+
 type transferSession struct {
 	tr      transport.Transport
 	release func()
-	done    chan struct{}
+	stop    chan struct{}
+	stopped chan struct{}
 }
 
 type muxSession struct {
@@ -24,6 +45,8 @@ type muxSession struct {
 	remote       string
 	writeMu      sync.Mutex
 	makeraActive atomic.Bool
+	inTransfer   atomic.Bool
+	xferMu       sync.Mutex
 	xfer         *transferSession
 }
 
@@ -56,6 +79,7 @@ func (s *Server) tryReserveSlot() bool {
 func (m *muxSession) writeRaw(data []byte) error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
+	_ = m.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_, err := m.conn.Write(data)
 	return err
 }
@@ -68,7 +92,13 @@ func (m *muxSession) run() {
 	defer close(stopCh)
 	defer m.endTransfer()
 
+	cmdCh := make(chan queuedCmd, 32)
+	workerDone := make(chan struct{})
 	go m.forwardNormalInfo(infoCh, stopCh)
+	go m.commandWorker(cmdCh, stopCh, workerDone)
+	defer func() {
+		<-workerDone
+	}()
 
 	dec := protocol.NewFrameDecoder()
 	buf := make([]byte, 4096)
@@ -76,7 +106,7 @@ func (m *muxSession) run() {
 		n, err := m.conn.Read(buf)
 		if n > 0 {
 			for _, f := range dec.Feed(buf[:n]) {
-				m.handleFrame(f)
+				m.handleFrame(f, cmdCh)
 			}
 		}
 		if err != nil {
@@ -95,8 +125,8 @@ func (m *muxSession) forwardNormalInfo(infoCh <-chan []byte, stopCh <-chan struc
 			if !ok {
 				return
 			}
-			// Suppress 0x90 broadcasts while the client runs `echo echo\n` detection.
-			if !m.makeraActive.Load() {
+			// Suppress 0x90 broadcasts while probing (`echo echo\n`) or during an active binary transfer.
+			if !m.makeraActive.Load() || m.inTransfer.Load() {
 				continue
 			}
 			if err := m.writeRaw(raw); err != nil {
@@ -107,24 +137,43 @@ func (m *muxSession) forwardNormalInfo(infoCh <-chan []byte, stopCh <-chan struc
 	}
 }
 
-func (m *muxSession) handleFrame(f protocol.Frame) {
+func (m *muxSession) commandWorker(cmdCh <-chan queuedCmd, stopCh <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	for {
+		select {
+		case <-stopCh:
+			return
+		case cmd := <-cmdCh:
+			m.handleCtrlMulti(cmd.payload, cmd.raw)
+		}
+	}
+}
+
+func (m *muxSession) handleFrame(f protocol.Frame, cmdCh chan<- queuedCmd) {
 	m.makeraActive.Store(true)
 	raw := protocol.BuildFrame(f.Type, f.Payload)
 
-	if m.xfer != nil {
-		m.forwardTransfer(f, raw)
+	// Always handle realtime control frames (0xA1) immediately in the reader loop so
+	// E-Stop (0x18) and Pause (!) can never be blocked behind opMu or a queued command.
+	if f.Type == protocol.PTypeCtrlSingle {
+		m.handleCtrlSingle(f.Payload)
+		return
+	}
+
+	if m.activeTransfer() != nil {
+		m.forwardTransfer(raw)
 		return
 	}
 	if protocol.IsTransferStartType(f.Type) {
 		m.startTransfer(raw)
 		return
 	}
-
-	switch f.Type {
-	case protocol.PTypeCtrlSingle:
-		m.handleCtrlSingle(f.Payload)
-	case protocol.PTypeCtrlMulti:
-		m.handleCtrlMulti(f.Payload, raw)
+	if f.Type == protocol.PTypeCtrlMulti {
+		select {
+		case cmdCh <- queuedCmd{payload: f.Payload, raw: raw}:
+		default:
+			_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: command queue full\r\n")))
+		}
 	}
 }
 
@@ -172,7 +221,15 @@ func (m *muxSession) handleCtrlMulti(payload, raw []byte) {
 		}
 		return
 	}
-	_ = m.srv.mgr.RelayMultiCommand(raw, 250*time.Millisecond)
+	if err := m.srv.mgr.RelayMultiCommand(raw, 250*time.Millisecond); err != nil {
+		_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: "+err.Error()+"\r\n")))
+	}
+}
+
+func (m *muxSession) activeTransfer() *transferSession {
+	m.xferMu.Lock()
+	defer m.xferMu.Unlock()
+	return m.xfer
 }
 
 func (m *muxSession) startTransfer(raw []byte) {
@@ -181,52 +238,88 @@ func (m *muxSession) startTransfer(raw []byte) {
 		_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: transfer busy\r\n")))
 		return
 	}
-	done := make(chan struct{})
-	m.xfer = &transferSession{tr: tr, release: rel, done: done}
-	go m.readTransferLoop(tr, done)
+	xs := &transferSession{
+		tr:      tr,
+		release: rel,
+		stop:    make(chan struct{}),
+		stopped: make(chan struct{}),
+	}
+	m.xferMu.Lock()
+	m.xfer = xs
+	m.inTransfer.Store(true)
+	m.xferMu.Unlock()
+
+	go m.readTransferLoop(xs)
 	if _, err := tr.Write(raw); err != nil {
 		m.endTransfer()
+		_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: transfer start failed\r\n")))
 	}
 }
 
-func (m *muxSession) forwardTransfer(f protocol.Frame, raw []byte) {
-	if _, err := m.xfer.tr.Write(raw); err != nil {
-		m.endTransfer()
-		_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: transfer write failed\r\n")))
+func (m *muxSession) forwardTransfer(raw []byte) {
+	xs := m.activeTransfer()
+	if xs == nil {
 		return
 	}
-	if protocol.IsTransferEndType(f.Type) {
+	if _, err := xs.tr.Write(raw); err != nil {
 		m.endTransfer()
+		_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: transfer write failed\r\n")))
 	}
 }
 
-func (m *muxSession) readTransferLoop(tr transport.Transport, done <-chan struct{}) {
+func (m *muxSession) readTransferLoop(xs *transferSession) {
+	defer close(xs.stopped)
+	dec := protocol.NewFrameDecoder()
 	rbuf := make([]byte, 4096)
+	lastActivity := time.Now()
 	for {
 		select {
-		case <-done:
+		case <-xs.stop:
 			return
 		default:
 		}
-		_ = tr.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-		n, err := tr.Read(rbuf)
+		_ = xs.tr.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		n, err := xs.tr.Read(rbuf)
 		if n > 0 {
-			if werr := m.writeRaw(rbuf[:n]); werr != nil {
-				_ = m.conn.Close()
-				return
+			lastActivity = time.Now()
+			for _, f := range dec.Feed(rbuf[:n]) {
+				out := protocol.BuildFrame(f.Type, f.Payload)
+				if werr := m.writeRaw(out); werr != nil {
+					_ = m.conn.Close()
+					return
+				}
+				if protocol.IsTransferEndType(f.Type) {
+					go m.endTransfer()
+					return
+				}
 			}
 		}
 		if err != nil {
-			continue
+			if isTimeoutErr(err) {
+				if time.Since(lastActivity) >= transferIdleTimeout {
+					go m.endTransfer()
+					return
+				}
+				continue
+			}
+			go m.endTransfer()
+			return
 		}
 	}
 }
 
 func (m *muxSession) endTransfer() {
-	if m.xfer == nil {
+	m.xferMu.Lock()
+	xs := m.xfer
+	if xs == nil {
+		m.xferMu.Unlock()
 		return
 	}
-	close(m.xfer.done)
-	m.xfer.release()
 	m.xfer = nil
+	m.inTransfer.Store(false)
+	m.xferMu.Unlock()
+
+	close(xs.stop)
+	<-xs.stopped
+	xs.release()
 }
