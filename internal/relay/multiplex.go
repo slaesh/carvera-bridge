@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	transferIdleTimeout = 10 * time.Second
+	transferIdleTimeout = 30 * time.Second
 	clientDoneTimeout   = 2500 * time.Millisecond
 )
 
@@ -37,13 +37,14 @@ type queuedCmd struct {
 }
 
 type transferSession struct {
-	tr         transport.Transport
-	release    func()
-	stop       chan struct{}
-	stopped    chan struct{}
-	released   chan struct{}
-	clientDone atomic.Bool
-	doneAt     atomic.Int64
+	tr             transport.Transport
+	release        func()
+	stop           chan struct{}
+	stopped        chan struct{}
+	released       chan struct{}
+	clientDone     atomic.Bool
+	clientCanceled atomic.Bool
+	doneAt         atomic.Int64
 }
 
 type muxSession struct {
@@ -348,7 +349,11 @@ func (m *muxSession) forwardTransferIfActive(ptype byte, raw []byte) bool {
 		m.xferMu.Unlock()
 		return false
 	}
-	if ptype == protocol.PTypeFileCan || ptype == protocol.PTypeFileEnd {
+	if ptype == protocol.PTypeFileCan {
+		xs.doneAt.CompareAndSwap(0, time.Now().UnixNano())
+		xs.clientCanceled.Store(true)
+		xs.clientDone.Store(true)
+	} else if ptype == protocol.PTypeFileEnd {
 		xs.doneAt.CompareAndSwap(0, time.Now().UnixNano())
 		xs.clientDone.Store(true)
 	}
@@ -379,7 +384,7 @@ func (m *muxSession) readTransferLoop(xs *transferSession) {
 			lastActivity = time.Now()
 			for _, f := range dec.Feed(rbuf[:n]) {
 				out := protocol.BuildFrame(f.Type, f.Payload)
-				if protocol.IsTransferEndType(f.Type) || (xs.clientDone.Load() && f.Type == protocol.PTypeNormalInfo) {
+				if protocol.IsTransferEndType(f.Type) || (xs.clientCanceled.Load() && f.Type == protocol.PTypeNormalInfo) {
 					// Detach and release ownership/opMu BEFORE forwarding the terminal frame so
 					// the client's very next command sees OwnerBridge and a free transport.
 					m.detachAndReleaseTransfer(xs)
@@ -406,6 +411,8 @@ func (m *muxSession) readTransferLoop(xs *transferSession) {
 					continue
 				}
 				if time.Since(lastActivity) >= transferIdleTimeout {
+					_, _ = xs.tr.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
+					_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeFileCan, []byte("idle timeout\r\n")))
 					m.detachAndReleaseTransfer(xs)
 					return
 				}
@@ -463,6 +470,9 @@ func (m *muxSession) stopTransfer(markClosed bool) {
 
 	close(xs.stop)
 	<-xs.stopped
+	if !xs.clientDone.Load() && !xs.clientCanceled.Load() {
+		_, _ = xs.tr.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
+	}
 	xs.release()
 	close(xs.released)
 
