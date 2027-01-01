@@ -439,32 +439,18 @@ func (m *muxSession) detachAndReleaseTransfer(xs *transferSession) {
 }
 
 func (m *muxSession) markClosedAndEndTransfer() {
-	m.xferMu.Lock()
-	m.closed = true
-	xs := m.xfer
-	if xs == nil {
-		m.xferMu.Unlock()
-		return
-	}
-	m.xfer = nil
-	m.inTransfer.Store(false)
-	m.releasing = xs.released
-	m.xferMu.Unlock()
-
-	close(xs.stop)
-	<-xs.stopped
-	xs.release()
-	close(xs.released)
-
-	m.xferMu.Lock()
-	if m.releasing == xs.released {
-		m.releasing = nil
-	}
-	m.xferMu.Unlock()
+	m.stopTransfer(true)
 }
 
 func (m *muxSession) endTransfer() {
+	m.stopTransfer(false)
+}
+
+func (m *muxSession) stopTransfer(markClosed bool) {
 	m.xferMu.Lock()
+	if markClosed {
+		m.closed = true
+	}
 	xs := m.xfer
 	if xs == nil {
 		m.xferMu.Unlock()

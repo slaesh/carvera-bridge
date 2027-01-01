@@ -16,19 +16,39 @@ import (
 	"github.com/slaesh/carvera-bridge/internal/xmodem"
 )
 
-func readFrameWithTimeout(t *testing.T, conn net.Conn, dec *protocol.FrameDecoder, wantType byte, timeout time.Duration) protocol.Frame {
+type frameConnReader struct {
+	conn    net.Conn
+	dec     *protocol.FrameDecoder
+	pending []protocol.Frame
+}
+
+func newFrameConnReader(conn net.Conn) *frameConnReader {
+	return &frameConnReader{conn: conn, dec: protocol.NewFrameDecoder()}
+}
+
+func (r *frameConnReader) readType(t *testing.T, wantType byte, timeout time.Duration) protocol.Frame {
 	t.Helper()
 	buf := make([]byte, 4096)
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		_ = conn.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
-		n, err := conn.Read(buf)
-		if n > 0 {
-			for _, f := range dec.Feed(buf[:n]) {
-				if f.Type == wantType {
-					return f
-				}
+	for {
+		for i, f := range r.pending {
+			if f.Type == wantType {
+				r.pending = append(r.pending[:i], r.pending[i+1:]...)
+				return f
 			}
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		step := 150 * time.Millisecond
+		if rem := time.Until(deadline); rem < step {
+			step = rem
+		}
+		_ = r.conn.SetReadDeadline(time.Now().Add(step))
+		n, err := r.conn.Read(buf)
+		if n > 0 {
+			r.pending = append(r.pending, r.dec.Feed(buf[:n])...)
+			continue
 		}
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -39,6 +59,12 @@ func readFrameWithTimeout(t *testing.T, conn net.Conn, dec *protocol.FrameDecode
 	}
 	t.Fatalf("timed out waiting for frame 0x%02X", wantType)
 	return protocol.Frame{}
+}
+
+func readFrameWithTimeout(t *testing.T, conn net.Conn, dec *protocol.FrameDecoder, wantType byte, timeout time.Duration) protocol.Frame {
+	t.Helper()
+	r := &frameConnReader{conn: conn, dec: dec}
+	return r.readType(t, wantType, timeout)
 }
 
 func TestMultiplexRelayTwoControllersAndREST(t *testing.T) {
@@ -325,12 +351,14 @@ func TestMultiplexConfigStreamSlidingDeadlineAndTransferRaces(t *testing.T) {
 
 	// Client 1 cancels its transfer and immediately queues `version`; commandWorker must wait
 	// for the cancel teardown and succeed instead of returning ErrBusyXfer.
+	fr1 := newFrameConnReader(c1)
+	fr1.dec = dec1
 	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
 	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeCtrlMulti, []byte("version")))
 	verDeadline := time.Now().Add(3 * time.Second)
 	gotVersion := false
 	for time.Now().Before(verDeadline) {
-		f := readFrameWithTimeout(t, c1, dec1, protocol.PTypeNormalInfo, time.Until(verDeadline))
+		f := fr1.readType(t, protocol.PTypeNormalInfo, time.Until(verDeadline))
 		msg := strings.TrimSpace(string(f.Payload))
 		low := strings.ToLower(msg)
 		if strings.Contains(low, "busy") || strings.Contains(low, "error") {
