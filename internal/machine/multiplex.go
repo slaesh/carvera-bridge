@@ -345,26 +345,54 @@ func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 	return nil
 }
 
-// TryAcquireForTransfer non-blockingly reserves opMu and OwnerTransfer exclusively
-// for a stateful binary session initiated by a multiplexed relay client.
-// Never blocks the client's reader loop so E-Stop (0x18) remains immediately responsive.
+// TryAcquireForTransfer reserves opMu and OwnerTransfer exclusively for a stateful binary
+// session initiated by a multiplexed relay client. It rejects immediately if disconnected
+// or owned by another relay/transfer, and retries briefly (up to 300ms) only when opMu is
+// temporarily held by a routine background poll.
 func (m *Manager) TryAcquireForTransfer() (transport.Transport, func(), error) {
-	if !m.opMu.TryLock() {
-		return nil, nil, ErrBusyXfer
-	}
-	m.mu.Lock()
-	if !m.connected {
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for {
+		m.mu.Lock()
+		if !m.connected {
+			m.mu.Unlock()
+			return nil, nil, ErrNotConn
+		}
+		if m.owner == OwnerRelay {
+			m.mu.Unlock()
+			return nil, nil, ErrBusyRelay
+		}
+		if m.owner == OwnerTransfer {
+			m.mu.Unlock()
+			return nil, nil, ErrBusyXfer
+		}
 		m.mu.Unlock()
-		m.opMu.Unlock()
-		return nil, nil, ErrNotConn
+
+		if m.opMu.TryLock() {
+			m.mu.Lock()
+			if !m.connected {
+				m.mu.Unlock()
+				m.opMu.Unlock()
+				return nil, nil, ErrNotConn
+			}
+			if m.owner == OwnerRelay {
+				m.mu.Unlock()
+				m.opMu.Unlock()
+				return nil, nil, ErrBusyRelay
+			}
+			if m.owner == OwnerTransfer {
+				m.mu.Unlock()
+				m.opMu.Unlock()
+				return nil, nil, ErrBusyXfer
+			}
+			m.owner = OwnerTransfer
+			m.mu.Unlock()
+			break
+		}
+		if time.Now().After(deadline) {
+			return nil, nil, ErrBusyXfer
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if m.owner == OwnerRelay {
-		m.mu.Unlock()
-		m.opMu.Unlock()
-		return nil, nil, ErrBusyRelay
-	}
-	m.owner = OwnerTransfer
-	m.mu.Unlock()
 
 	released := false
 	release := func() {

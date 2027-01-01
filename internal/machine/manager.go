@@ -425,6 +425,8 @@ func (m *Manager) PollStatus() error {
 	if _, err := m.tr.Write(m.session.EncodeRealtime('?')); err != nil {
 		m.mu.Lock()
 		m.connected = false
+		m.statusRawFrame = nil
+		m.diagRawFrame = nil
 		m.consecutivePollMisses = 0
 		cb := m.onStatus
 		m.mu.Unlock()
@@ -480,6 +482,8 @@ func (m *Manager) PollStatus() error {
 		if isOwnerBridge && misses >= maxConsecutivePollMisses && stale {
 			m.mu.Lock()
 			m.connected = false
+			m.statusRawFrame = nil
+			m.diagRawFrame = nil
 			m.consecutivePollMisses = 0
 			cb := m.onStatus
 			m.mu.Unlock()

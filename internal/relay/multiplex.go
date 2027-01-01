@@ -304,12 +304,17 @@ func (m *muxSession) readTransferLoop(xs *transferSession) {
 			lastActivity = time.Now()
 			for _, f := range dec.Feed(rbuf[:n]) {
 				out := protocol.BuildFrame(f.Type, f.Payload)
-				if werr := m.writeRaw(out); werr != nil {
-					_ = m.conn.Close()
-					go m.endTransfer()
+				if protocol.IsTransferEndType(f.Type) {
+					// Detach and release ownership/opMu BEFORE forwarding the terminal frame so
+					// the client's very next command sees OwnerBridge and a free transport.
+					m.detachAndReleaseTransfer(xs)
+					if werr := m.writeRaw(out); werr != nil {
+						_ = m.conn.Close()
+					}
 					return
 				}
-				if protocol.IsTransferEndType(f.Type) {
+				if werr := m.writeRaw(out); werr != nil {
+					_ = m.conn.Close()
 					go m.endTransfer()
 					return
 				}
@@ -327,6 +332,19 @@ func (m *muxSession) readTransferLoop(xs *transferSession) {
 			return
 		}
 	}
+}
+
+func (m *muxSession) detachAndReleaseTransfer(xs *transferSession) {
+	m.xferMu.Lock()
+	if m.xfer != xs {
+		m.xferMu.Unlock()
+		return
+	}
+	m.xfer = nil
+	m.inTransfer.Store(false)
+	m.xferMu.Unlock()
+
+	xs.release()
 }
 
 func (m *muxSession) endTransfer() {
