@@ -35,11 +35,12 @@ type Config struct {
 }
 
 type Server struct {
-	mgr     *machine.Manager
-	cfg     Config
-	backups *machine.BackupStore
-	uploads *uploadManager
-	mux     *http.ServeMux
+	mgr             *machine.Manager
+	cfg             Config
+	backups         *machine.BackupStore
+	firmwareUpdates *machine.FirmwareUpdateStore
+	uploads         *uploadManager
+	mux             *http.ServeMux
 }
 
 func NewServer(mgr *machine.Manager, cfg Config) *Server {
@@ -50,11 +51,12 @@ func NewServer(mgr *machine.Manager, cfg Config) *Server {
 		cfg.BackupDir = "/tmp/carvera-backups"
 	}
 	s := &Server{
-		mgr:     mgr,
-		cfg:     cfg,
-		backups: machine.NewBackupStore(cfg.BackupDir),
-		uploads: newUploadManager(),
-		mux:     http.NewServeMux(),
+		mgr:             mgr,
+		cfg:             cfg,
+		backups:         machine.NewBackupStore(cfg.BackupDir),
+		firmwareUpdates: machine.NewFirmwareUpdateStore(),
+		uploads:         newUploadManager(),
+		mux:             http.NewServeMux(),
 	}
 	s.routes()
 	return s
@@ -131,6 +133,9 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v1/backups", s.withAuth(s.handleListBackups))
 	s.mux.HandleFunc("GET /api/v1/backups/{id}", s.withAuth(s.handleGetBackup))
 	s.mux.HandleFunc("GET /api/v1/backups/{id}/download", s.withAuth(s.handleDownloadBackup))
+	s.mux.HandleFunc("POST /api/v1/firmware/update", s.withAuth(s.handleUpdateFirmware))
+	s.mux.HandleFunc("GET /api/v1/firmware/updates", s.withAuth(s.handleListFirmwareUpdates))
+	s.mux.HandleFunc("GET /api/v1/firmware/updates/{id}", s.withAuth(s.handleGetFirmwareUpdate))
 	s.mux.HandleFunc("POST /api/v1/job/play", s.withAuth(s.handlePlay))
 	s.mux.HandleFunc("POST /api/v1/job/pause", s.withAuth(s.handlePause))
 	s.mux.HandleFunc("POST /api/v1/job/resume", s.withAuth(s.handleResume))
@@ -531,6 +536,125 @@ func (s *Server) handleDownloadBackup(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(zipData)
 }
 
+func toFirmwareUpdateJobDTO(r machine.FirmwareUpdateRecord) generated.FirmwareUpdateJob {
+	job := generated.FirmwareUpdateJob{
+		Id:          r.ID,
+		Status:      generated.FirmwareUpdateStatus(r.Status),
+		Phase:       generated.FirmwareUpdatePhase(r.Phase),
+		StartedAt:   r.StartedAt,
+		FinishedAt:  r.FinishedAt,
+		SizeBytes:   r.SizeBytes,
+		Verified:    r.Verified,
+		ProgressPct: r.ProgressPct,
+	}
+	if r.MD5 != "" {
+		v := r.MD5
+		job.Md5 = &v
+	}
+	if r.SHA256 != "" {
+		v := r.SHA256
+		job.Sha256 = &v
+	}
+	if r.BackupJobID != "" {
+		v := r.BackupJobID
+		job.BackupJobId = &v
+	}
+	if r.PreviousVersion != "" {
+		v := r.PreviousVersion
+		job.PreviousVersion = &v
+	}
+	if r.NewVersion != "" {
+		v := r.NewVersion
+		job.NewVersion = &v
+	}
+	if r.Error != "" {
+		v := r.Error
+		job.Error = &v
+	}
+	return job
+}
+
+func parseBoolQueryDefault(r *http.Request, key string, def bool) bool {
+	raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get(key)))
+	switch raw {
+	case "true", "1", "yes":
+		return true
+	case "false", "0", "no":
+		return false
+	default:
+		return def
+	}
+}
+
+func (s *Server) handleUpdateFirmware(w http.ResponseWriter, r *http.Request) {
+	confirm := parseBoolQueryDefault(r, "confirm", false)
+	if s.mgr.SafeMode() && !confirm {
+		writeError(w, http.StatusForbidden, "forbidden", "safe mode is enabled; pass ?confirm=true to update firmware")
+		return
+	}
+
+	isAsync := parseBoolQueryDefault(r, "async", true)
+	opts := machine.FirmwareUpdateOptions{
+		Backup:         parseBoolQueryDefault(r, "backup", true),
+		Reset:          parseBoolQueryDefault(r, "reset", true),
+		ExpectedMD5:    strings.TrimSpace(r.URL.Query().Get("expectedMd5")),
+		ExpectedSHA256: strings.TrimSpace(r.URL.Query().Get("expectedSha256")),
+	}
+
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, machine.MaxFirmwareBytes))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", fmt.Sprintf("firmware exceeds %d bytes limit", machine.MaxFirmwareBytes))
+			return
+		}
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	if isAsync {
+		rec, err := s.firmwareUpdates.Start(s.mgr, s.backups, data, opts)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, toFirmwareUpdateJobDTO(rec))
+		return
+	}
+
+	rec, err := s.firmwareUpdates.RunSync(s.mgr, s.backups, data, opts)
+	if err != nil {
+		// If a job record was created and ran, return its error status via writeDomainError
+		// when no job ran, otherwise return 500/400 with the detailed failure.
+		if rec.ID != "" {
+			writeError(w, http.StatusBadRequest, "firmware_update_failed", err.Error())
+			return
+		}
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toFirmwareUpdateJobDTO(rec))
+}
+
+func (s *Server) handleListFirmwareUpdates(w http.ResponseWriter, _ *http.Request) {
+	recs := s.firmwareUpdates.List()
+	jobs := make([]generated.FirmwareUpdateJob, 0, len(recs))
+	for _, r := range recs {
+		jobs = append(jobs, toFirmwareUpdateJobDTO(r))
+	}
+	writeJSON(w, http.StatusOK, generated.FirmwareUpdateListResponse{Jobs: jobs})
+}
+
+func (s *Server) handleGetFirmwareUpdate(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	rec, ok := s.firmwareUpdates.Get(id)
+	if !ok {
+		writeError(w, http.StatusNotFound, "not_found", "firmware update job not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, toFirmwareUpdateJobDTO(rec))
+}
+
 func (s *Server) handlePlay(w http.ResponseWriter, r *http.Request) {
 	var req generated.PlayJobRequest
 	if !decodeJSONBody(w, r, &req) {
@@ -741,7 +865,7 @@ func writeDomainError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusForbidden, "forbidden", err.Error())
 	case errors.Is(err, machine.ErrMachineInHold):
 		writeError(w, http.StatusConflict, "machine_in_hold", err.Error())
-	case errors.Is(err, machine.ErrBusyRelay), errors.Is(err, machine.ErrBusyXfer):
+	case errors.Is(err, machine.ErrBusyRelay), errors.Is(err, machine.ErrBusyXfer), errors.Is(err, machine.ErrFirmwareNotIdle):
 		writeError(w, http.StatusConflict, "conflict", err.Error())
 	case errors.Is(err, machine.ErrNotConn):
 		writeError(w, http.StatusServiceUnavailable, "unavailable", err.Error())

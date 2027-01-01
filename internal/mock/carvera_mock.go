@@ -281,6 +281,31 @@ func (s *CarveraServer) handleTextCmd(c net.Conn, cmd string) {
 		delete(s.files, p)
 		s.mu.Unlock()
 		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ok\n")))
+	case strings.HasPrefix(cmd, "mv "):
+		fields := strings.Fields(strings.TrimPrefix(cmd, "mv "))
+		if len(fields) != 2 {
+			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("error: invalid mv\n")))
+			return
+		}
+		src, dst := unescapePath(fields[0]), unescapePath(fields[1])
+		s.mu.Lock()
+		data, ok := s.files[src]
+		if !ok {
+			s.mu.Unlock()
+			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("error: no such file\n")))
+			return
+		}
+		if _, exists := s.files[dst]; exists {
+			s.mu.Unlock()
+			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("error: destination exists\n")))
+			return
+		}
+		s.files[dst] = data
+		delete(s.files, src)
+		s.mu.Unlock()
+		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ok\n")))
+	case cmd == "reset":
+		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ok\n")))
 	case strings.HasPrefix(cmd, "play "):
 		s.mu.Lock()
 		s.state = "Run"

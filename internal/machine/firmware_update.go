@@ -1,0 +1,472 @@
+package machine
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/slaesh/carvera-bridge/internal/protocol"
+	"github.com/slaesh/carvera-bridge/internal/xmodem"
+)
+
+const (
+	FirmwareStatusPending   = "pending"
+	FirmwareStatusRunning   = "running"
+	FirmwareStatusCompleted = "completed"
+	FirmwareStatusFailed    = "failed"
+
+	FirmwarePhaseQueued       = "queued"
+	FirmwarePhaseBackup       = "backup"
+	FirmwarePhaseUploading    = "uploading"
+	FirmwarePhaseVerifying    = "verifying"
+	FirmwarePhaseSwapping     = "swapping"
+	FirmwarePhaseResetting    = "resetting"
+	FirmwarePhaseReconnecting = "reconnecting"
+	FirmwarePhaseDone         = "done"
+	FirmwarePhaseFailed       = "failed"
+
+	FirmwareStagingPath = "/sd/firmware.new"
+	FirmwareTargetPath  = "/sd/firmware.bin"
+	FirmwareBackupPath  = "/sd/firmware.old"
+
+	// MaxFirmwareBytes caps firmware uploads at 1 MiB (LPC1768/1769 flash is 512 KiB).
+	MaxFirmwareBytes = 1 << 20
+
+	maxStoredFirmwareJobs = 20
+	defaultReconnectWait  = 60 * time.Second
+)
+
+var (
+	ErrFirmwareNotFound = errors.New("firmware update job not found")
+	ErrFirmwareNotIdle  = errors.New("machine must be Idle before updating firmware")
+	ErrFirmwareVerify   = errors.New("firmware read-back verification failed")
+	ErrFirmwareInvalid  = errors.New("invalid firmware image or checksum")
+)
+
+type FirmwareUpdateOptions struct {
+	Backup           bool
+	Reset            bool
+	ExpectedMD5      string
+	ExpectedSHA256   string
+	ReconnectTimeout time.Duration
+}
+
+type FirmwareUpdateRecord struct {
+	ID              string
+	Status          string
+	Phase           string
+	StartedAt       time.Time
+	FinishedAt      *time.Time
+	SizeBytes       int64
+	MD5             string
+	SHA256          string
+	Verified        bool
+	BackupJobID     string
+	PreviousVersion string
+	NewVersion      string
+	ProgressPct     int
+	Error           string
+}
+
+func (r *FirmwareUpdateRecord) clone() FirmwareUpdateRecord {
+	cp := *r
+	if r.FinishedAt != nil {
+		t := *r.FinishedAt
+		cp.FinishedAt = &t
+	}
+	return cp
+}
+
+// SafeMode reports whether the bridge's safe-mode guard is currently active.
+func (m *Manager) SafeMode() bool {
+	return m.safeMode
+}
+
+func (m *Manager) checkIdleForFirmwareUpdate() error {
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	if err := m.checkNotHeld(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	st := m.status
+	m.mu.Unlock()
+	if st != nil && st.State != "" && !strings.EqualFold(st.State, "Idle") {
+		return fmt.Errorf("%w (current state: %s)", ErrFirmwareNotIdle, st.State)
+	}
+	return nil
+}
+
+func validateFirmwareData(data []byte, opts FirmwareUpdateOptions) (string, string, error) {
+	if len(data) == 0 {
+		return "", "", fmt.Errorf("%w: empty firmware payload", ErrFirmwareInvalid)
+	}
+	if len(data) > MaxFirmwareBytes {
+		return "", "", fmt.Errorf("%w: firmware exceeds %d bytes", ErrFirmwareInvalid, MaxFirmwareBytes)
+	}
+	md5Sum := md5.Sum(data)
+	md5Hex := hex.EncodeToString(md5Sum[:])
+	shaSum := sha256.Sum256(data)
+	shaHex := hex.EncodeToString(shaSum[:])
+
+	if exp := strings.ToLower(strings.TrimSpace(opts.ExpectedMD5)); exp != "" {
+		if len(exp) != 32 || exp != md5Hex {
+			return md5Hex, shaHex, fmt.Errorf("%w: expected md5 %s, got %s", ErrFirmwareInvalid, exp, md5Hex)
+		}
+	}
+	if exp := strings.ToLower(strings.TrimSpace(opts.ExpectedSHA256)); exp != "" {
+		if len(exp) != 64 || exp != shaHex {
+			return md5Hex, shaHex, fmt.Errorf("%w: expected sha256 %s, got %s", ErrFirmwareInvalid, exp, shaHex)
+		}
+	}
+	return md5Hex, shaHex, nil
+}
+
+// InstallFirmware uploads `data` to /sd/firmware.new, reads it back to verify exact byte/MD5/SHA-256
+// equality, atomically swaps /sd/firmware.bin -> /sd/firmware.old and /sd/firmware.new -> /sd/firmware.bin,
+// and optionally issues `reset` and waits for the machine to reconnect.
+func (m *Manager) InstallFirmware(
+	data []byte,
+	opts FirmwareUpdateOptions,
+	onPhase func(phase string, progressPct int),
+	onVerified func(verified bool),
+) (newVersion string, err error) {
+	emit := func(phase string, pct int) {
+		if onPhase != nil {
+			onPhase(phase, pct)
+		}
+	}
+
+	md5Hex, shaHex, err := validateFirmwareData(data, opts)
+	if err != nil {
+		return "", err
+	}
+	if err := m.checkIdleForFirmwareUpdate(); err != nil {
+		return "", err
+	}
+
+	// 1. Upload to staging path (/sd/firmware.new)
+	emit(FirmwarePhaseUploading, 0)
+	if err := m.uploadRawSD(FirmwareStagingPath, data, func(sent, total int) {
+		pct := 0
+		if total > 0 {
+			pct = (sent * 100) / total
+			if pct > 100 {
+				pct = 100
+			}
+		}
+		emit(FirmwarePhaseUploading, pct)
+	}); err != nil {
+		return "", fmt.Errorf("upload %s: %w", FirmwareStagingPath, err)
+	}
+
+	// 2. Read back /sd/firmware.new and verify exact bytes + hashes.
+	//    Never touch /sd/firmware.bin if verification fails.
+	emit(FirmwarePhaseVerifying, 0)
+	readBack, err := m.DownloadFile(FirmwareStagingPath)
+	if err != nil {
+		m.bestEffortRemoveSD(FirmwareStagingPath)
+		return "", fmt.Errorf("read-back %s: %w", FirmwareStagingPath, err)
+	}
+	rbMD5Sum := md5.Sum(readBack)
+	rbMD5 := hex.EncodeToString(rbMD5Sum[:])
+	rbSHASum := sha256.Sum256(readBack)
+	rbSHA := hex.EncodeToString(rbSHASum[:])
+	if len(readBack) != len(data) || !bytes.Equal(readBack, data) || rbMD5 != md5Hex || rbSHA != shaHex {
+		m.bestEffortRemoveSD(FirmwareStagingPath)
+		return "", fmt.Errorf("%w: uploaded %dB (md5=%s) != read-back %dB (md5=%s)",
+			ErrFirmwareVerify, len(data), md5Hex, len(readBack), rbMD5)
+	}
+	if onVerified != nil {
+		onVerified(true)
+	}
+	emit(FirmwarePhaseVerifying, 100)
+
+	// 3. Swap: remove old .old, move current firmware.bin -> firmware.old, move firmware.new -> firmware.bin.
+	//    Smoothieware FATFS `mv` does not overwrite an existing destination file.
+	emit(FirmwarePhaseSwapping, 0)
+	m.bestEffortRemoveSD(FirmwareBackupPath)
+	if err := m.moveSD(FirmwareTargetPath, FirmwareBackupPath); err != nil {
+		m.Logf("warn", "firmware swap: move %s -> %s skipped (%v)", FirmwareTargetPath, FirmwareBackupPath, err)
+	}
+	if err := m.moveSD(FirmwareStagingPath, FirmwareTargetPath); err != nil {
+		return "", fmt.Errorf("swap %s -> %s: %w", FirmwareStagingPath, FirmwareTargetPath, err)
+	}
+	emit(FirmwarePhaseSwapping, 100)
+
+	if !opts.Reset {
+		return m.Snapshot().FirmwareVersion, nil
+	}
+
+	// 4. Issue `reset` and wait for reconnect + new firmware version.
+	emit(FirmwarePhaseResetting, 0)
+	m.opMu.Lock()
+	_, _ = m.execCommandLocked("reset", 1000*time.Millisecond)
+	m.opMu.Unlock()
+	emit(FirmwarePhaseReconnecting, 0)
+	_ = m.Close()
+
+	waitDur := opts.ReconnectTimeout
+	if waitDur <= 0 {
+		waitDur = defaultReconnectWait
+	}
+	deadline := time.Now().Add(waitDur)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		lastErr = m.Connect(ctx)
+		cancel()
+		if lastErr == nil {
+			ver := m.Snapshot().FirmwareVersion
+			emit(FirmwarePhaseDone, 100)
+			return ver, nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return "", fmt.Errorf("firmware flashed to %s, but reconnect timed out after %s: %w", FirmwareTargetPath, waitDur, lastErr)
+}
+
+func (m *Manager) uploadRawSD(target string, data []byte, onProgress func(sent, total int)) error {
+	if err := m.checkNotHeld(); err != nil {
+		return err
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	m.owner = OwnerTransfer
+	m.mu.Unlock()
+	defer func() {
+		m.drainAndResetLocked()
+		m.mu.Lock()
+		if m.owner == OwnerTransfer {
+			m.owner = OwnerBridge
+		}
+		m.mu.Unlock()
+	}()
+
+	if _, err := m.tr.Write(m.session.EncodeFileCommand("upload " + protocol.EscapePath(target))); err != nil {
+		return err
+	}
+	_, err := xmodem.SendFramed(m.tr, data, onProgress)
+	return err
+}
+
+func (m *Manager) moveSD(src, dst string) error {
+	cmd := "mv " + protocol.EscapePath(src) + " " + protocol.EscapePath(dst)
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
+	lines, err := m.execCommandLocked(cmd, 2500*time.Millisecond)
+	if err != nil {
+		return err
+	}
+	return checkFirmwareLinesError("move", lines)
+}
+
+func (m *Manager) bestEffortRemoveSD(target string) {
+	cmd := "rm " + protocol.EscapePath(target) + " -e"
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if err := m.checkWritable(); err != nil {
+		return
+	}
+	_, _ = m.execCommandLocked(cmd, 1500*time.Millisecond)
+}
+
+// FirmwareUpdateStore manages asynchronous and synchronous firmware update jobs.
+type FirmwareUpdateStore struct {
+	mu      sync.Mutex
+	jobs    map[string]*FirmwareUpdateRecord
+	order   []string
+	running bool
+}
+
+func NewFirmwareUpdateStore() *FirmwareUpdateStore {
+	return &FirmwareUpdateStore{
+		jobs: make(map[string]*FirmwareUpdateRecord),
+	}
+}
+
+func newFirmwareUpdateID() string {
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	return fmt.Sprintf("fw-%s-%s", time.Now().UTC().Format("20060102-150405"), hex.EncodeToString(b[:]))
+}
+
+func (s *FirmwareUpdateStore) createJob(mgr *Manager, data []byte, opts FirmwareUpdateOptions) (FirmwareUpdateRecord, error) {
+	md5Hex, shaHex, err := validateFirmwareData(data, opts)
+	if err != nil {
+		return FirmwareUpdateRecord{}, err
+	}
+	if err := mgr.checkIdleForFirmwareUpdate(); err != nil {
+		return FirmwareUpdateRecord{}, err
+	}
+
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return FirmwareUpdateRecord{}, ErrBusyXfer
+	}
+	id := newFirmwareUpdateID()
+	rec := &FirmwareUpdateRecord{
+		ID:              id,
+		Status:          FirmwareStatusPending,
+		Phase:           FirmwarePhaseQueued,
+		StartedAt:       time.Now().UTC(),
+		SizeBytes:       int64(len(data)),
+		MD5:             md5Hex,
+		SHA256:          shaHex,
+		PreviousVersion: mgr.Snapshot().FirmwareVersion,
+	}
+	s.jobs[id] = rec
+	s.order = append([]string{id}, s.order...)
+	s.running = true
+	s.pruneLocked()
+	initial := rec.clone()
+	s.mu.Unlock()
+	return initial, nil
+}
+
+// Start queues and executes a firmware update asynchronously.
+func (s *FirmwareUpdateStore) Start(mgr *Manager, backups *BackupStore, data []byte, opts FirmwareUpdateOptions) (FirmwareUpdateRecord, error) {
+	rec, err := s.createJob(mgr, data, opts)
+	if err != nil {
+		return FirmwareUpdateRecord{}, err
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	go s.run(mgr, backups, rec.ID, cp, opts)
+	return rec, nil
+}
+
+// RunSync executes a firmware update synchronously and returns the final job record.
+func (s *FirmwareUpdateStore) RunSync(mgr *Manager, backups *BackupStore, data []byte, opts FirmwareUpdateOptions) (FirmwareUpdateRecord, error) {
+	rec, err := s.createJob(mgr, data, opts)
+	if err != nil {
+		return FirmwareUpdateRecord{}, err
+	}
+	cp := make([]byte, len(data))
+	copy(cp, data)
+	s.run(mgr, backups, rec.ID, cp, opts)
+	final, _ := s.Get(rec.ID)
+	if final.Status == FirmwareStatusFailed {
+		return final, errors.New(final.Error)
+	}
+	return final, nil
+}
+
+func (s *FirmwareUpdateStore) run(mgr *Manager, backups *BackupStore, id string, data []byte, opts FirmwareUpdateOptions) {
+	s.update(id, func(r *FirmwareUpdateRecord) {
+		r.Status = FirmwareStatusRunning
+	})
+
+	var runErr error
+	if opts.Backup && backups != nil {
+		s.update(id, func(r *FirmwareUpdateRecord) {
+			r.Phase = FirmwarePhaseBackup
+			r.ProgressPct = 0
+		})
+		bkp, err := backups.RunSync(mgr)
+		if err != nil {
+			runErr = fmt.Errorf("pre-update backup failed: %w", err)
+		} else {
+			s.update(id, func(r *FirmwareUpdateRecord) {
+				r.BackupJobID = bkp.ID
+			})
+		}
+	}
+
+	var newVer string
+	if runErr == nil {
+		newVer, runErr = mgr.InstallFirmware(
+			data,
+			opts,
+			func(phase string, pct int) {
+				s.update(id, func(r *FirmwareUpdateRecord) {
+					r.Phase = phase
+					r.ProgressPct = pct
+				})
+			},
+			func(verified bool) {
+				s.update(id, func(r *FirmwareUpdateRecord) {
+					r.Verified = verified
+				})
+			},
+		)
+	}
+
+	finished := time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.running = false
+	rec, ok := s.jobs[id]
+	if !ok {
+		return
+	}
+	rec.FinishedAt = &finished
+	if runErr != nil {
+		rec.Status = FirmwareStatusFailed
+		rec.Phase = FirmwarePhaseFailed
+		rec.Error = runErr.Error()
+		log.Printf("firmware update job %s failed: %v", id, runErr)
+		return
+	}
+	rec.Status = FirmwareStatusCompleted
+	rec.Phase = FirmwarePhaseDone
+	rec.NewVersion = newVer
+	rec.ProgressPct = 100
+	log.Printf("firmware update job %s completed (%d bytes, md5=%s, newVersion=%q)", id, rec.SizeBytes, rec.MD5, rec.NewVersion)
+}
+
+func (s *FirmwareUpdateStore) update(id string, fn func(r *FirmwareUpdateRecord)) {
+	s.mu.Lock()
+	if rec, ok := s.jobs[id]; ok {
+		fn(rec)
+	}
+	s.mu.Unlock()
+}
+
+func (s *FirmwareUpdateStore) List() []FirmwareUpdateRecord {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]FirmwareUpdateRecord, 0, len(s.order))
+	for _, id := range s.order {
+		if rec, ok := s.jobs[id]; ok {
+			out = append(out, rec.clone())
+		}
+	}
+	return out
+}
+
+func (s *FirmwareUpdateStore) Get(id string) (FirmwareUpdateRecord, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rec, ok := s.jobs[id]
+	if !ok {
+		return FirmwareUpdateRecord{}, false
+	}
+	return rec.clone(), true
+}
+
+func (s *FirmwareUpdateStore) pruneLocked() {
+	for len(s.order) > maxStoredFirmwareJobs {
+		lastID := s.order[len(s.order)-1]
+		s.order = s.order[:len(s.order)-1]
+		delete(s.jobs, lastID)
+	}
+}
