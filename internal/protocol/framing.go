@@ -112,6 +112,11 @@ func (d *FrameDecoder) Reset() {
 	d.packetData = d.packetData[:0]
 }
 
+// InFrame returns true when the decoder is currently mid-frame.
+func (d *FrameDecoder) InFrame() bool {
+	return d.state != stateWaitHeader
+}
+
 // Feed consumes raw bytes and returns every valid CRC-checked frame found.
 func (d *FrameDecoder) Feed(data []byte) []Frame {
 	var out []Frame

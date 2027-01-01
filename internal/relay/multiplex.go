@@ -38,6 +38,7 @@ type transferSession struct {
 	stop            chan struct{}
 	stopped         chan struct{}
 	clientCancelled atomic.Bool
+	cancelledAt     atomic.Int64
 }
 
 type muxSession struct {
@@ -279,7 +280,12 @@ func (m *muxSession) forwardTransferIfActive(ptype byte, raw []byte) bool {
 		m.xferMu.Unlock()
 		return false
 	}
+	if xs.clientCancelled.Load() && ptype == protocol.PTypeCtrlMulti {
+		m.xferMu.Unlock()
+		return false
+	}
 	if ptype == protocol.PTypeFileCan {
+		xs.cancelledAt.CompareAndSwap(0, time.Now().UnixNano())
 		xs.clientCancelled.Store(true)
 	}
 	_, err := xs.tr.Write(raw)
@@ -326,11 +332,15 @@ func (m *muxSession) readTransferLoop(xs *transferSession) {
 		}
 		if err != nil {
 			if isTimeoutErr(err) {
-				limit := transferIdleTimeout
 				if xs.clientCancelled.Load() {
-					limit = 1500 * time.Millisecond
+					cAt := xs.cancelledAt.Load()
+					if cAt > 0 && time.Since(time.Unix(0, cAt)) >= 1500*time.Millisecond {
+						m.detachAndReleaseTransfer(xs)
+						return
+					}
+					continue
 				}
-				if time.Since(lastActivity) >= limit {
+				if time.Since(lastActivity) >= transferIdleTimeout {
 					m.detachAndReleaseTransfer(xs)
 					return
 				}

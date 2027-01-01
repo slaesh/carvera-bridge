@@ -292,8 +292,7 @@ func (m *Manager) RelayConfigStreamCommand(rawFrame []byte, timeout time.Duratio
 				}
 			}
 			// Real firmware emits the terminating EOT (0x04) as a raw unframed byte via _putc(EOT).
-			if sawLines && chunk[len(chunk)-1] == 0x04 {
-				out = append(out, protocol.BuildFrame(protocol.PTypeNormalInfo, []byte{0x04}))
+			if sawLines && !dec.InFrame() && chunk[len(chunk)-1] == 0x04 {
 				return out, nil
 			}
 		}
