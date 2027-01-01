@@ -65,4 +65,12 @@ func TestEvaluateFeaturesAndOverrides(t *testing.T) {
 	if res[FeatureCtrlPriority].Enabled || res[FeatureCtrlPriority].Source != "firmware" {
 		t.Fatalf("expected ctrl_priority auto->firmware disabled, got %+v", res[FeatureCtrlPriority])
 	}
+
+	// Unknown flag names and multiplex_relay override must fail explicitly.
+	if _, err := ParseFeatureOverrides("-baud_upgarde"); err == nil {
+		t.Fatalf("expected error for unknown feature flag typo")
+	}
+	if _, err := ParseFeatureOverrides("+multiplex_relay"); err == nil {
+		t.Fatalf("expected error for overriding multiplex_relay via CARVERA_FEATURES")
+	}
 }

@@ -116,6 +116,24 @@ const (
 	FeatureMultiplexRelay = "multiplex_relay"
 )
 
+var validOverrideFeatures = map[string]bool{
+	FeatureBaudUpgrade:  true,
+	FeatureLsHidden:     true,
+	FeatureHoldReject:   true,
+	FeatureCtrlPriority: true,
+	FeatureWPUart2Baud:  true,
+}
+
+func validateOverrideName(name string) error {
+	if name == FeatureMultiplexRelay {
+		return fmt.Errorf("feature %q is controlled by CARVERA_RELAY_MODE, not CARVERA_FEATURES", name)
+	}
+	if !validOverrideFeatures[name] {
+		return fmt.Errorf("unknown feature flag %q", name)
+	}
+	return nil
+}
+
 // ParseFeatureOverrides parses CARVERA_FEATURES syntax:
 //   - "+flag" or "flag=on" or "flag=true" or "flag=1"   -> OverrideOn
 //   - "-flag" or "flag=off" or "flag=false" or "flag=0" -> OverrideOff
@@ -133,11 +151,17 @@ func ParseFeatureOverrides(spec string) (map[string]FeatureOverride, error) {
 			if name == "" {
 				return nil, fmt.Errorf("invalid feature token %q", rawTok)
 			}
+			if err := validateOverrideName(name); err != nil {
+				return nil, err
+			}
 			out[name] = OverrideOn
 		case strings.HasPrefix(tok, "-"):
 			name := strings.TrimSpace(tok[1:])
 			if name == "" {
 				return nil, fmt.Errorf("invalid feature token %q", rawTok)
+			}
+			if err := validateOverrideName(name); err != nil {
+				return nil, err
 			}
 			out[name] = OverrideOff
 		case strings.Contains(tok, "="):
@@ -146,6 +170,9 @@ func ParseFeatureOverrides(spec string) (map[string]FeatureOverride, error) {
 			v = strings.TrimSpace(v)
 			if k == "" {
 				return nil, fmt.Errorf("invalid feature token %q", rawTok)
+			}
+			if err := validateOverrideName(k); err != nil {
+				return nil, err
 			}
 			switch v {
 			case "on", "true", "1", "yes":
@@ -158,6 +185,9 @@ func ParseFeatureOverrides(spec string) (map[string]FeatureOverride, error) {
 				return nil, fmt.Errorf("invalid feature value %q for %q", v, k)
 			}
 		default:
+			if err := validateOverrideName(tok); err != nil {
+				return nil, err
+			}
 			out[tok] = OverrideOn
 		}
 	}
@@ -211,11 +241,9 @@ func EvaluateFeatures(fwRaw string, overrides map[string]FeatureOverride, multip
 			true,
 			false,
 		),
-		FeatureMultiplexRelay: resolve(
-			FeatureMultiplexRelay,
-			multiplexEnabled,
-			false,
-			multiplexEnabled,
-		),
+		FeatureMultiplexRelay: FeatureStatus{
+			Enabled: multiplexEnabled,
+			Source:  "default",
+		},
 	}
 }

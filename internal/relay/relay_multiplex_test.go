@@ -187,3 +187,146 @@ func TestMultiplexRelayTwoControllersAndREST(t *testing.T) {
 		t.Fatalf("expected new client to connect after previous disconnects, got count=%d", srv.ClientCount())
 	}
 }
+
+type connTransport struct {
+	c net.Conn
+}
+
+func (t *connTransport) Open(_ context.Context) error       { return nil }
+func (t *connTransport) Close() error                       { return t.c.Close() }
+func (t *connTransport) Read(p []byte) (int, error)         { return t.c.Read(p) }
+func (t *connTransport) Write(p []byte) (int, error)        { return t.c.Write(p) }
+func (t *connTransport) SetReadDeadline(d time.Time) error  { return t.c.SetReadDeadline(d) }
+func (t *connTransport) Address() string                    { return "pipe://test" }
+
+func TestMultiplexConfigStreamSlidingDeadlineAndTransferRaces(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	// Start a minimal mock peer on serverConn speaking Makera frames.
+	estopSeen := make(chan struct{}, 1)
+	go func() {
+		dec := protocol.NewFrameDecoder()
+		buf := make([]byte, 4096)
+		for {
+			n, err := serverConn.Read(buf)
+			if err != nil {
+				return
+			}
+			for _, f := range dec.Feed(buf[:n]) {
+				switch f.Type {
+				case protocol.PTypeCtrlSingle:
+					if len(f.Payload) == 1 && f.Payload[0] == 0x18 {
+						select {
+						case estopSeen <- struct{}{}:
+						default:
+						}
+					} else if len(f.Payload) == 1 && f.Payload[0] == '?' {
+						_, _ = serverConn.Write(protocol.BuildFrame(protocol.PTypeStatusRes, []byte("<Idle|MPos:0.000,0.000,0.000|WPos:0.000,0.000,0.000>\r\n")))
+					}
+				case protocol.PTypeCtrlMulti:
+					cmd := strings.TrimSpace(string(f.Payload))
+					if strings.HasPrefix(cmd, "config-get-all") {
+						// Emit 5 chunks spaced 90ms apart (360ms total > old 200ms truncation bug),
+						// ending with a raw unframed EOT (0x04) like real firmware.
+						for i := 0; i < 5; i++ {
+							line := "k" + string(rune('0'+i)) + " v\r\n"
+							_, _ = serverConn.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte(line)))
+							if i < 4 {
+								time.Sleep(90 * time.Millisecond)
+							}
+						}
+						_, _ = serverConn.Write([]byte{0x04})
+					} else if cmd == "version" {
+						_, _ = serverConn.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("version = 2.3.1c-ctrlprio\r\n")))
+					}
+				case protocol.PTypeFileStart:
+					_, _ = serverConn.Write(protocol.BuildFrame(protocol.PTypeFileMD5, []byte("deadbeef\n")))
+				case protocol.PTypeFileCan:
+					go func() {
+						time.Sleep(80 * time.Millisecond)
+						_, _ = serverConn.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("Info: Transfer canceled!\r\n")))
+					}()
+				}
+			}
+		}
+	}()
+
+	tr := &connTransport{c: clientConn}
+	mgr := machine.NewManager(tr, true)
+	if err := mgr.Connect(context.Background()); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer mgr.Close()
+
+	// 1. config-get-all stream longer than 200ms must deliver all 5 lines intact.
+	frames, err := mgr.RelayConfigStreamCommand(
+		protocol.BuildFrame(protocol.PTypeCtrlMulti, []byte("config-get-all -e")),
+		3*time.Second,
+	)
+	if err != nil {
+		t.Fatalf("RelayConfigStreamCommand: %v", err)
+	}
+	if len(frames) != 5 {
+		t.Fatalf("expected all 5 config chunks across sliding deadline, got %d", len(frames))
+	}
+
+	// 2. Start multiplex relay with 2 clients for transfer busy + E-Stop + client cancel tests.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	srv := relay.NewServer(mgr, addr, "TestMuxRace", "", 0)
+	srv.SetMode(relay.ModeMultiplex, 2)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Run(ctx) }()
+
+	dial := func() net.Conn {
+		dl := time.Now().Add(2 * time.Second)
+		for time.Now().Before(dl) {
+			if c, derr := net.DialTimeout("tcp", addr, 100*time.Millisecond); derr == nil {
+				return c
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("dial failed")
+		return nil
+	}
+
+	c1 := dial()
+	defer c1.Close()
+	c2 := dial()
+	defer c2.Close()
+	dec1 := protocol.NewFrameDecoder()
+	dec2 := protocol.NewFrameDecoder()
+
+	// Client 1 starts a transfer and stays in it (peer replies PTYPE_FILE_MD5, not end).
+	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeFileStart, []byte("upload /sd/gcodes/a.nc\n")))
+	_ = readFrameWithTimeout(t, c1, dec1, protocol.PTypeFileMD5, 2*time.Second)
+
+	// Client 2 tries PTYPE_FILE_START during Client 1's transfer -> must receive PTYPE_FILE_CAN.
+	_, _ = c2.Write(protocol.BuildFrame(protocol.PTypeFileStart, []byte("upload /sd/gcodes/b.nc\n")))
+	_ = readFrameWithTimeout(t, c2, dec2, protocol.PTypeFileCan, 2*time.Second)
+
+	// E-Stop (0x18) from Client 2 MUST bypass the active transfer immediately.
+	_, _ = c2.Write(protocol.BuildFrame(protocol.PTypeCtrlSingle, []byte{0x18}))
+	select {
+	case <-estopSeen:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected E-Stop (0x18) to bypass active transfer immediately")
+	}
+
+	// Client 1 cancels its transfer and immediately queues `version`; commandWorker must wait
+	// for the cancel teardown and succeed instead of returning ErrBusyXfer.
+	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeFileCan, nil))
+	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeCtrlMulti, []byte("version")))
+	verFrame := readFrameWithTimeout(t, c1, dec1, protocol.PTypeNormalInfo, 3*time.Second)
+	if strings.Contains(strings.ToLower(string(verFrame.Payload)), "busy") {
+		t.Fatalf("expected cancel teardown wait before follow-up cmd, got %q", verFrame.Payload)
+	}
+}

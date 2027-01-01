@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/slaesh/carvera-bridge/internal/protocol"
@@ -215,6 +216,9 @@ func (m *Manager) RelayLoadCommand(rawFrame []byte, timeout time.Duration) ([][]
 					return out, nil
 				case protocol.PTypeNormalInfo:
 					m.broadcastNormalInfo(raw)
+					if strings.Contains(string(f.Payload), "Machine is in Hold") {
+						return out, ErrMachineInHold
+					}
 				case protocol.PTypeStatusRes:
 					m.mu.Lock()
 					m.statusRawFrame = raw
@@ -253,10 +257,11 @@ func (m *Manager) RelayConfigStreamCommand(rawFrame []byte, timeout time.Duratio
 	}
 	dec := protocol.NewFrameDecoder()
 	buf := make([]byte, 8192)
-	deadline := time.Now().Add(timeout)
+	hardDeadline := time.Now().Add(timeout)
+	idleDeadline := hardDeadline
 	sawLines := false
 	var out [][]byte
-	for time.Now().Before(deadline) {
+	for time.Now().Before(idleDeadline) {
 		step := 200 * time.Millisecond
 		if sawLines {
 			step = 120 * time.Millisecond
@@ -272,10 +277,12 @@ func (m *Manager) RelayConfigStreamCommand(rawFrame []byte, timeout time.Duratio
 				case protocol.PTypeNormalInfo:
 					sawLines = true
 					out = append(out, raw)
+					// Extend sliding idle window on every received frame, capped at hardDeadline.
 					tail := time.Now().Add(200 * time.Millisecond)
-					if tail.Before(deadline) {
-						deadline = tail
+					if tail.After(hardDeadline) {
+						tail = hardDeadline
 					}
+					idleDeadline = tail
 					for _, b := range f.Payload {
 						if b == 0x04 {
 							return out, nil
@@ -325,11 +332,22 @@ func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 	if _, err := m.tr.Write(rawFrame); err != nil {
 		return err
 	}
+	// Invalidate cached diagnose frame when a relay client toggles peripherals (M821, M801, M7, M321, ...).
+	cmdDec := protocol.NewFrameDecoder()
+	for _, cf := range cmdDec.Feed(rawFrame) {
+		if cf.Type == protocol.PTypeCtrlMulti && isPeripheralToggleCmd(strings.TrimSpace(string(cf.Payload))) {
+			m.mu.Lock()
+			m.diagRawFrame = nil
+			m.mu.Unlock()
+			break
+		}
+	}
 	dec := protocol.NewFrameDecoder()
 	buf := make([]byte, 4096)
-	deadline := time.Now().Add(wait)
+	hardDeadline := time.Now().Add(wait)
+	idleDeadline := hardDeadline
 	sawReply := false
-	for time.Now().Before(deadline) {
+	for time.Now().Before(idleDeadline) {
 		step := 80 * time.Millisecond
 		if sawReply {
 			step = 35 * time.Millisecond
@@ -343,11 +361,12 @@ func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 				case protocol.PTypeNormalInfo:
 					sawReply = true
 					m.broadcastNormalInfo(raw)
-					// Shrink remaining wait once we have received output.
+					// Extend sliding idle window on every received frame, capped at hardDeadline.
 					tail := time.Now().Add(45 * time.Millisecond)
-					if tail.Before(deadline) {
-						deadline = tail
+					if tail.After(hardDeadline) {
+						tail = hardDeadline
 					}
+					idleDeadline = tail
 				case protocol.PTypeStatusRes:
 					m.mu.Lock()
 					m.statusRawFrame = raw
@@ -377,6 +396,9 @@ func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 // or owned by another relay/transfer, and retries briefly (up to 300ms) only when opMu is
 // temporarily held by a routine background poll.
 func (m *Manager) TryAcquireForTransfer() (transport.Transport, func(), error) {
+	if err := m.checkNotHeld(); err != nil {
+		return nil, nil, err
+	}
 	deadline := time.Now().Add(300 * time.Millisecond)
 	for {
 		m.mu.Lock()
