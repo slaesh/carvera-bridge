@@ -339,6 +339,8 @@ func (m *Manager) verifyStatusAtCurrentBaudLocked() bool {
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	m.connected = false
+	m.statusRawFrame = nil
+	m.diagRawFrame = nil
 	m.mu.Unlock()
 	return m.tr.Close()
 }

@@ -93,11 +93,15 @@ func (m *Manager) broadcastNormalInfo(rawFrame []byte) {
 }
 
 // CachedStatusFrame returns the latest raw PTYPE_STATUS_RES (0x81) frame from cache.
-// If no frame is cached yet and the bridge owns the transport, it triggers a single poll.
+// Returns ErrNotConn immediately if disconnected so clients never see stale Idle frames.
 func (m *Manager) CachedStatusFrame() ([]byte, error) {
 	m.mu.Lock()
+	conn := m.connected
 	frame := m.statusRawFrame
 	m.mu.Unlock()
+	if !conn {
+		return nil, ErrNotConn
+	}
 	if len(frame) > 0 {
 		out := make([]byte, len(frame))
 		copy(out, frame)
@@ -117,16 +121,23 @@ func (m *Manager) CachedStatusFrame() ([]byte, error) {
 	return out, nil
 }
 
-// CachedDiagnoseFrame returns the latest raw PTYPE_DIAG_RES (0x82) frame from cache.
-// If no frame is cached yet and the bridge owns the transport, it triggers a single diagnose poll.
-func (m *Manager) CachedDiagnoseFrame() ([]byte, error) {
+// CachedDiagnoseFrame returns the latest raw PTYPE_DIAG_RES (0x82) frame from cache
+// without blocking the caller on UART I/O.
+func (m *Manager) CachedDiagnoseFrame(allowPoll bool) ([]byte, error) {
 	m.mu.Lock()
+	conn := m.connected
 	frame := m.diagRawFrame
 	m.mu.Unlock()
+	if !conn {
+		return nil, ErrNotConn
+	}
 	if len(frame) > 0 {
 		out := make([]byte, len(frame))
 		copy(out, frame)
 		return out, nil
+	}
+	if !allowPoll {
+		return nil, ErrNotConn
 	}
 	if err := m.checkWritable(); err != nil {
 		return nil, err
@@ -164,7 +175,7 @@ func (m *Manager) RelayRealtime(ctrl byte) error {
 	return err
 }
 
-// RelayLoadCommand forwards a raw Makera load command frame (ls, md5sum) under opMu
+// RelayLoadCommand forwards a raw Makera load command frame (ls, rm, mv, mkdir, wlan) under opMu
 // and collects raw 0x83..0x85 response frames for the requesting relay client.
 func (m *Manager) RelayLoadCommand(rawFrame []byte, timeout time.Duration) ([][]byte, error) {
 	if err := m.checkWritable(); err != nil {
@@ -172,6 +183,9 @@ func (m *Manager) RelayLoadCommand(rawFrame []byte, timeout time.Duration) ([][]
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
 
 	if _, err := m.tr.Write(rawFrame); err != nil {
 		return nil, err
@@ -215,6 +229,59 @@ func (m *Manager) RelayLoadCommand(rawFrame []byte, timeout time.Duration) ([][]
 	return out, nil
 }
 
+// RelayConfigStreamCommand forwards `config-get-all` under opMu and collects all
+// PTYPE_NORMAL_INFO (0x90) frames until EOT (0x04) or timeout, routing them 1:1 to the caller.
+func (m *Manager) RelayConfigStreamCommand(rawFrame []byte, timeout time.Duration) ([][]byte, error) {
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if err := m.checkWritable(); err != nil {
+		return nil, err
+	}
+	if _, err := m.tr.Write(rawFrame); err != nil {
+		return nil, err
+	}
+	dec := protocol.NewFrameDecoder()
+	buf := make([]byte, 8192)
+	deadline := time.Now().Add(timeout)
+	var out [][]byte
+	for time.Now().Before(deadline) {
+		_ = m.tr.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		n, err := m.tr.Read(buf)
+		if n > 0 {
+			for _, f := range dec.Feed(buf[:n]) {
+				raw := protocol.BuildFrame(f.Type, f.Payload)
+				switch f.Type {
+				case protocol.PTypeNormalInfo:
+					out = append(out, raw)
+					for _, b := range f.Payload {
+						if b == 0x04 {
+							return out, nil
+						}
+					}
+				case protocol.PTypeStatusRes:
+					m.mu.Lock()
+					m.statusRawFrame = raw
+					m.mu.Unlock()
+				case protocol.PTypeDiagRes:
+					m.mu.Lock()
+					m.diagRawFrame = raw
+					m.mu.Unlock()
+				}
+			}
+		}
+		if err != nil {
+			if isTimeoutErr(err) {
+				continue
+			}
+			return out, err
+		}
+	}
+	return out, nil
+}
+
 // RelayMultiCommand forwards a raw PTYPE_CTRL_MULTI frame under opMu and broadcasts
 // any 0x90 responses received to all subscribed relay clients, shrinking the tail
 // window promptly once output arrives so interactive commands stay fast.
@@ -224,6 +291,9 @@ func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	if err := m.checkWritable(); err != nil {
+		return err
+	}
 
 	if _, err := m.tr.Write(rawFrame); err != nil {
 		return err
@@ -275,11 +345,13 @@ func (m *Manager) RelayMultiCommand(rawFrame []byte, wait time.Duration) error {
 	return nil
 }
 
-// AcquireForTransfer reserves opMu and OwnerTransfer exclusively for a stateful binary
-// session (file/config/factory/streamed play) initiated by a multiplexed relay client.
-// Lock order matches AcquireForRelay: opMu first, then mu.
-func (m *Manager) AcquireForTransfer() (transport.Transport, func(), error) {
-	m.opMu.Lock()
+// TryAcquireForTransfer non-blockingly reserves opMu and OwnerTransfer exclusively
+// for a stateful binary session initiated by a multiplexed relay client.
+// Never blocks the client's reader loop so E-Stop (0x18) remains immediately responsive.
+func (m *Manager) TryAcquireForTransfer() (transport.Transport, func(), error) {
+	if !m.opMu.TryLock() {
+		return nil, nil, ErrBusyXfer
+	}
 	m.mu.Lock()
 	if !m.connected {
 		m.mu.Unlock()
@@ -290,11 +362,6 @@ func (m *Manager) AcquireForTransfer() (transport.Transport, func(), error) {
 		m.mu.Unlock()
 		m.opMu.Unlock()
 		return nil, nil, ErrBusyRelay
-	}
-	if m.owner == OwnerTransfer {
-		m.mu.Unlock()
-		m.opMu.Unlock()
-		return nil, nil, ErrBusyXfer
 	}
 	m.owner = OwnerTransfer
 	m.mu.Unlock()

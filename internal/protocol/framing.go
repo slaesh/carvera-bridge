@@ -211,11 +211,18 @@ func IsLoadCommand(cmd string) bool {
 		first = trimmed[:idx]
 	}
 	switch first {
-	case "ls", "md5sum":
+	case "ls", "rm", "mv", "mkdir", "wlan":
 		return true
 	default:
 		return false
 	}
+}
+
+// IsConfigGetAllCommand returns true for `config-get-all` commands whose response streams
+// across multiple PTYPE_NORMAL_INFO (0x90) frames terminated by EOT (0x04).
+func IsConfigGetAllCommand(cmd string) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(cmd))
+	return trimmed == "config-get-all" || strings.HasPrefix(trimmed, "config-get-all ")
 }
 
 // IsBaudCommand returns true for runtime `baud ...` commands.

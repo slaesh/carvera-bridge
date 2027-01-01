@@ -86,18 +86,25 @@ func (m *muxSession) writeRaw(data []byte) error {
 
 func (m *muxSession) run() {
 	infoCh, unsub := m.srv.mgr.SubscribeNormalInfo()
-	defer unsub()
-
 	stopCh := make(chan struct{})
-	defer close(stopCh)
-	defer m.endTransfer()
-
 	cmdCh := make(chan queuedCmd, 32)
 	workerDone := make(chan struct{})
-	go m.forwardNormalInfo(infoCh, stopCh)
+	infoDone := make(chan struct{})
+
+	go m.forwardNormalInfo(infoCh, stopCh, infoDone)
 	go m.commandWorker(cmdCh, stopCh, workerDone)
+
+	// Single ordered teardown (avoids LIFO defer deadlock):
+	// 1. Signal workers to stop
+	// 2. End any active transfer (releases opMu so commandWorker cannot stay blocked)
+	// 3. Wait for both goroutines to exit
+	// 4. Unsubscribe from normal-info broadcasts
 	defer func() {
+		close(stopCh)
+		m.endTransfer()
 		<-workerDone
+		<-infoDone
+		unsub()
 	}()
 
 	dec := protocol.NewFrameDecoder()
@@ -116,7 +123,8 @@ func (m *muxSession) run() {
 	}
 }
 
-func (m *muxSession) forwardNormalInfo(infoCh <-chan []byte, stopCh <-chan struct{}) {
+func (m *muxSession) forwardNormalInfo(infoCh <-chan []byte, stopCh <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
 	for {
 		select {
 		case <-stopCh:
@@ -160,12 +168,11 @@ func (m *muxSession) handleFrame(f protocol.Frame, cmdCh chan<- queuedCmd) {
 		return
 	}
 
-	if m.activeTransfer() != nil {
-		m.forwardTransfer(raw)
+	if m.forwardTransferIfActive(raw) {
 		return
 	}
 	if protocol.IsTransferStartType(f.Type) {
-		m.startTransfer(raw)
+		m.startTransfer(f.Type, raw)
 		return
 	}
 	if f.Type == protocol.PTypeCtrlMulti {
@@ -188,7 +195,7 @@ func (m *muxSession) handleCtrlSingle(payload []byte) {
 			_ = m.writeRaw(st)
 		}
 	case '*':
-		if dg, err := m.srv.mgr.CachedDiagnoseFrame(); err == nil {
+		if dg, err := m.srv.mgr.CachedDiagnoseFrame(false); err == nil {
 			_ = m.writeRaw(dg)
 		}
 	default:
@@ -205,8 +212,19 @@ func (m *muxSession) handleCtrlMulti(payload, raw []byte) {
 		return
 	}
 	if protocol.IsDiagnoseCommand(cmd) {
-		if dg, err := m.srv.mgr.CachedDiagnoseFrame(); err == nil {
+		if dg, err := m.srv.mgr.CachedDiagnoseFrame(true); err == nil {
 			_ = m.writeRaw(dg)
+		}
+		return
+	}
+	if protocol.IsConfigGetAllCommand(cmd) {
+		respFrames, err := m.srv.mgr.RelayConfigStreamCommand(raw, 4000*time.Millisecond)
+		if err != nil {
+			_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: "+err.Error()+"\r\n")))
+			return
+		}
+		for _, rf := range respFrames {
+			_ = m.writeRaw(rf)
 		}
 		return
 	}
@@ -226,15 +244,12 @@ func (m *muxSession) handleCtrlMulti(payload, raw []byte) {
 	}
 }
 
-func (m *muxSession) activeTransfer() *transferSession {
-	m.xferMu.Lock()
-	defer m.xferMu.Unlock()
-	return m.xfer
-}
-
-func (m *muxSession) startTransfer(raw []byte) {
-	tr, rel, err := m.srv.mgr.AcquireForTransfer()
+func (m *muxSession) startTransfer(ptype byte, raw []byte) {
+	tr, rel, err := m.srv.mgr.TryAcquireForTransfer()
 	if err != nil {
+		if ptype == protocol.PTypeFileStart {
+			_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeFileCan, []byte("busy\r\n")))
+		}
 		_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: transfer busy\r\n")))
 		return
 	}
@@ -256,15 +271,20 @@ func (m *muxSession) startTransfer(raw []byte) {
 	}
 }
 
-func (m *muxSession) forwardTransfer(raw []byte) {
-	xs := m.activeTransfer()
+func (m *muxSession) forwardTransferIfActive(raw []byte) bool {
+	m.xferMu.Lock()
+	xs := m.xfer
 	if xs == nil {
-		return
+		m.xferMu.Unlock()
+		return false
 	}
-	if _, err := xs.tr.Write(raw); err != nil {
+	_, err := xs.tr.Write(raw)
+	m.xferMu.Unlock()
+	if err != nil {
 		m.endTransfer()
 		_ = m.writeRaw(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ERROR: transfer write failed\r\n")))
 	}
+	return true
 }
 
 func (m *muxSession) readTransferLoop(xs *transferSession) {
@@ -286,6 +306,7 @@ func (m *muxSession) readTransferLoop(xs *transferSession) {
 				out := protocol.BuildFrame(f.Type, f.Payload)
 				if werr := m.writeRaw(out); werr != nil {
 					_ = m.conn.Close()
+					go m.endTransfer()
 					return
 				}
 				if protocol.IsTransferEndType(f.Type) {

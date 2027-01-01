@@ -148,10 +148,6 @@ func TestMultiplexRelayTwoControllersAndREST(t *testing.T) {
 	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeCtrlMulti, []byte("ls -e -s /sd/gcodes")))
 	_ = readFrameWithTimeout(t, c1, dec1, protocol.PTypeLoadFinish, 3*time.Second)
 
-	// Controller #1 runs `md5sum /sd/gcodes/missing.nc` -> routed as load command (0x84 / 0x85).
-	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeCtrlMulti, []byte("md5sum /sd/gcodes/missing.nc")))
-	_ = readFrameWithTimeout(t, c1, dec1, protocol.PTypeLoadFinish, 3*time.Second)
-
 	// Controller #1 triggers a PTYPE_FILE_START download for a missing file -> firmware replies
 	// PTYPE_FILE_CAN (0xB5), which must release OwnerTransfer back to OwnerBridge automatically.
 	_, _ = c1.Write(protocol.BuildFrame(protocol.PTypeFileStart, []byte("download /sd/gcodes/does_not_exist.nc\n")))
@@ -167,5 +163,27 @@ func TestMultiplexRelayTwoControllersAndREST(t *testing.T) {
 	// REST must work again immediately after transfer cancel.
 	if _, err := mgr.SendMDI("version"); err != nil {
 		t.Fatalf("expected REST SendMDI to succeed after transfer cancel, got %v", err)
+	}
+
+	// Regression test for P0 LIFO defer deadlock: disconnecting both clients must release
+	// both slots promptly and allow a new client to connect cleanly.
+	_ = c1.Close()
+	_ = c2.Close()
+	dl = time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) && srv.ClientCount() != 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srv.ClientCount() != 0 {
+		t.Fatalf("expected 0 clients after disconnect (deadlock?), got %d", srv.ClientCount())
+	}
+
+	c4 := dial()
+	defer c4.Close()
+	dl = time.Now().Add(2 * time.Second)
+	for time.Now().Before(dl) && srv.ClientCount() != 1 {
+		time.Sleep(15 * time.Millisecond)
+	}
+	if srv.ClientCount() != 1 {
+		t.Fatalf("expected new client to connect after previous disconnects, got count=%d", srv.ClientCount())
 	}
 }
