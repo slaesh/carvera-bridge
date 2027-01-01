@@ -33,10 +33,11 @@ type queuedCmd struct {
 }
 
 type transferSession struct {
-	tr      transport.Transport
-	release func()
-	stop    chan struct{}
-	stopped chan struct{}
+	tr              transport.Transport
+	release         func()
+	stop            chan struct{}
+	stopped         chan struct{}
+	clientCancelled atomic.Bool
 }
 
 type muxSession struct {
@@ -168,7 +169,7 @@ func (m *muxSession) handleFrame(f protocol.Frame, cmdCh chan<- queuedCmd) {
 		return
 	}
 
-	if m.forwardTransferIfActive(raw) {
+	if m.forwardTransferIfActive(f.Type, raw) {
 		return
 	}
 	if protocol.IsTransferStartType(f.Type) {
@@ -191,7 +192,7 @@ func (m *muxSession) handleCtrlSingle(payload []byte) {
 	ctrl := payload[0]
 	switch ctrl {
 	case '?':
-		if st, err := m.srv.mgr.CachedStatusFrame(); err == nil {
+		if st, err := m.srv.mgr.CachedStatusFrame(false); err == nil {
 			_ = m.writeRaw(st)
 		}
 	case '*':
@@ -271,12 +272,15 @@ func (m *muxSession) startTransfer(ptype byte, raw []byte) {
 	}
 }
 
-func (m *muxSession) forwardTransferIfActive(raw []byte) bool {
+func (m *muxSession) forwardTransferIfActive(ptype byte, raw []byte) bool {
 	m.xferMu.Lock()
 	xs := m.xfer
 	if xs == nil {
 		m.xferMu.Unlock()
 		return false
+	}
+	if ptype == protocol.PTypeFileCan {
+		xs.clientCancelled.Store(true)
 	}
 	_, err := xs.tr.Write(raw)
 	m.xferMu.Unlock()
@@ -304,7 +308,7 @@ func (m *muxSession) readTransferLoop(xs *transferSession) {
 			lastActivity = time.Now()
 			for _, f := range dec.Feed(rbuf[:n]) {
 				out := protocol.BuildFrame(f.Type, f.Payload)
-				if protocol.IsTransferEndType(f.Type) {
+				if protocol.IsTransferEndType(f.Type) || (xs.clientCancelled.Load() && f.Type == protocol.PTypeNormalInfo) {
 					// Detach and release ownership/opMu BEFORE forwarding the terminal frame so
 					// the client's very next command sees OwnerBridge and a free transport.
 					m.detachAndReleaseTransfer(xs)
@@ -315,20 +319,24 @@ func (m *muxSession) readTransferLoop(xs *transferSession) {
 				}
 				if werr := m.writeRaw(out); werr != nil {
 					_ = m.conn.Close()
-					go m.endTransfer()
+					m.detachAndReleaseTransfer(xs)
 					return
 				}
 			}
 		}
 		if err != nil {
 			if isTimeoutErr(err) {
-				if time.Since(lastActivity) >= transferIdleTimeout {
-					go m.endTransfer()
+				limit := transferIdleTimeout
+				if xs.clientCancelled.Load() {
+					limit = 1500 * time.Millisecond
+				}
+				if time.Since(lastActivity) >= limit {
+					m.detachAndReleaseTransfer(xs)
 					return
 				}
 				continue
 			}
-			go m.endTransfer()
+			m.detachAndReleaseTransfer(xs)
 			return
 		}
 	}

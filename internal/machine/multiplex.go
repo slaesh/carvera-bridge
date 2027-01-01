@@ -94,7 +94,7 @@ func (m *Manager) broadcastNormalInfo(rawFrame []byte) {
 
 // CachedStatusFrame returns the latest raw PTYPE_STATUS_RES (0x81) frame from cache.
 // Returns ErrNotConn immediately if disconnected so clients never see stale Idle frames.
-func (m *Manager) CachedStatusFrame() ([]byte, error) {
+func (m *Manager) CachedStatusFrame(allowPoll bool) ([]byte, error) {
 	m.mu.Lock()
 	conn := m.connected
 	frame := m.statusRawFrame
@@ -106,6 +106,9 @@ func (m *Manager) CachedStatusFrame() ([]byte, error) {
 		out := make([]byte, len(frame))
 		copy(out, frame)
 		return out, nil
+	}
+	if !allowPoll {
+		return nil, ErrNotConn
 	}
 	if err := m.PollStatus(); err != nil {
 		return nil, err
@@ -158,7 +161,8 @@ func (m *Manager) CachedDiagnoseFrame(allowPoll bool) ([]byte, error) {
 }
 
 // RelayRealtime writes a single-byte realtime control frame (0xA1: !, ~, 0x18, 0x19, 0x1A)
-// directly to the transport, bypassing opMu so E-Stop/Pause/Resume never stall.
+// directly to the transport, bypassing opMu so E-Stop (0x18) never stalls.
+// During an active binary transfer only E-Stop (0x18) is forwarded to avoid corrupting XMODEM.
 func (m *Manager) RelayRealtime(ctrl byte) error {
 	m.mu.Lock()
 	conn := m.connected
@@ -170,6 +174,9 @@ func (m *Manager) RelayRealtime(ctrl byte) error {
 	}
 	if owner == OwnerRelay {
 		return ErrBusyRelay
+	}
+	if owner == OwnerTransfer && ctrl != 0x18 {
+		return ErrBusyXfer
 	}
 	_, err := m.tr.Write(frame)
 	return err
@@ -226,11 +233,12 @@ func (m *Manager) RelayLoadCommand(rawFrame []byte, timeout time.Duration) ([][]
 			return out, err
 		}
 	}
-	return out, nil
+	return out, errors.New("timed out waiting for load finish frame")
 }
 
 // RelayConfigStreamCommand forwards `config-get-all` under opMu and collects all
-// PTYPE_NORMAL_INFO (0x90) frames until EOT (0x04) or timeout, routing them 1:1 to the caller.
+// PTYPE_NORMAL_INFO (0x90) frames until EOT (0x04 — either framed or raw unframed byte)
+// or a short idle tail after receiving config lines.
 func (m *Manager) RelayConfigStreamCommand(rawFrame []byte, timeout time.Duration) ([][]byte, error) {
 	if err := m.checkWritable(); err != nil {
 		return nil, err
@@ -246,16 +254,28 @@ func (m *Manager) RelayConfigStreamCommand(rawFrame []byte, timeout time.Duratio
 	dec := protocol.NewFrameDecoder()
 	buf := make([]byte, 8192)
 	deadline := time.Now().Add(timeout)
+	sawLines := false
 	var out [][]byte
 	for time.Now().Before(deadline) {
-		_ = m.tr.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		step := 200 * time.Millisecond
+		if sawLines {
+			step = 120 * time.Millisecond
+		}
+		_ = m.tr.SetReadDeadline(time.Now().Add(step))
 		n, err := m.tr.Read(buf)
 		if n > 0 {
-			for _, f := range dec.Feed(buf[:n]) {
+			chunk := buf[:n]
+			frames := dec.Feed(chunk)
+			for _, f := range frames {
 				raw := protocol.BuildFrame(f.Type, f.Payload)
 				switch f.Type {
 				case protocol.PTypeNormalInfo:
+					sawLines = true
 					out = append(out, raw)
+					tail := time.Now().Add(200 * time.Millisecond)
+					if tail.Before(deadline) {
+						deadline = tail
+					}
 					for _, b := range f.Payload {
 						if b == 0x04 {
 							return out, nil
@@ -271,9 +291,17 @@ func (m *Manager) RelayConfigStreamCommand(rawFrame []byte, timeout time.Duratio
 					m.mu.Unlock()
 				}
 			}
+			// Real firmware emits the terminating EOT (0x04) as a raw unframed byte via _putc(EOT).
+			if sawLines && chunk[len(chunk)-1] == 0x04 {
+				out = append(out, protocol.BuildFrame(protocol.PTypeNormalInfo, []byte{0x04}))
+				return out, nil
+			}
 		}
 		if err != nil {
 			if isTimeoutErr(err) {
+				if sawLines {
+					return out, nil
+				}
 				continue
 			}
 			return out, err
@@ -402,11 +430,15 @@ func (m *Manager) TryAcquireForTransfer() (transport.Transport, func(), error) {
 			return
 		}
 		released = true
+		m.mu.Unlock()
+		// Drain stale bytes BEFORE exposing OwnerBridge so SendRealtime / Snapshot
+		// never race against drainAndResetLocked().
+		m.drainAndResetLocked()
+		m.mu.Lock()
 		if m.owner == OwnerTransfer {
 			m.owner = OwnerBridge
 		}
 		m.mu.Unlock()
-		m.drainAndResetLocked()
 		m.opMu.Unlock()
 	}
 	return m.tr, release, nil

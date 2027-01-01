@@ -206,20 +206,25 @@ func IsLoadCommand(cmd string) bool {
 	if trimmed == "" {
 		return false
 	}
-	first := trimmed
-	if idx := strings.IndexAny(trimmed, " \t"); idx >= 0 {
-		first = trimmed[:idx]
-	}
-	switch first {
-	case "ls", "rm", "mv", "mkdir", "wlan":
+	fields := strings.Fields(trimmed)
+	switch fields[0] {
+	case "ls", "rm", "mv", "mkdir":
 		return true
+	case "wlan":
+		// Firmware only emits PTYPE_LOAD_FINISH/ERROR when -e is passed (SimpleShell.cpp).
+		for _, f := range fields[1:] {
+			if f == "-e" {
+				return true
+			}
+		}
+		return false
 	default:
 		return false
 	}
 }
 
 // IsConfigGetAllCommand returns true for `config-get-all` commands whose response streams
-// across multiple PTYPE_NORMAL_INFO (0x90) frames terminated by EOT (0x04).
+// across multiple PTYPE_NORMAL_INFO (0x90) frames terminated by a raw EOT (0x04) byte.
 func IsConfigGetAllCommand(cmd string) bool {
 	trimmed := strings.TrimSpace(strings.ToLower(cmd))
 	return trimmed == "config-get-all" || strings.HasPrefix(trimmed, "config-get-all ")
@@ -236,23 +241,13 @@ func IsDiagnoseCommand(cmd string) bool {
 	return strings.TrimSpace(strings.ToLower(cmd)) == "diagnose"
 }
 
-// IsTransferStartType returns true for Makera frame types that initiate an exclusive
-// stateful binary transfer session (file, config, factory, streamed play/goto).
+// IsTransferStartType returns true for client-initiated Makera binary transfer starts.
+// Note: 0xD1/0xE1/0xF1/0xF6 are initiated by firmware (RemoteTransfer/Player), not host clients.
 func IsTransferStartType(ptype byte) bool {
-	switch ptype {
-	case PTypeFileStart, PTypeConfigBeg, PTypeFactBeg, PTypePlayBeg, PTypeGotoBeg:
-		return true
-	default:
-		return false
-	}
+	return ptype == PTypeFileStart
 }
 
-// IsTransferEndType returns true for Makera frame types that terminate a binary transfer session.
+// IsTransferEndType returns true for Makera frame types that terminate a file transfer session.
 func IsTransferEndType(ptype byte) bool {
-	switch ptype {
-	case PTypeFileEnd, PTypeFileCan, PTypeConfigEnd, PTypeConfigCan, PTypeFactEnd, PTypeFactCan, PTypePlayEnd, PTypePlayCan:
-		return true
-	default:
-		return false
-	}
+	return ptype == PTypeFileEnd || ptype == PTypeFileCan
 }
