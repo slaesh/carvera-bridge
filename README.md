@@ -89,6 +89,9 @@ Every flag can also be passed via environment variable:
 | `CARVERA_ALLOW_INSECURE` | `-allow-insecure` | `false` | Allow starting without `CARVERA_TOKEN` on non-loopback addresses (not recommended) |
 | `CARVERA_ALLOW_ORIGIN` | `-allow-origin` | `""` | Optional comma-separated CORS `Access-Control-Allow-Origin` allowlist (e.g. `http://localhost:5173,http://carvera-bridge`; empty disables CORS headers) |
 | `CARVERA_RELAY` | `-relay` | `""` | Optional TCP controller relay listen address (e.g. `:2222`). Disabled by default. |
+| `CARVERA_RELAY_MODE` | `-relay-mode` | `exclusive` | Relay mode: `exclusive` (legacy single-client proxy) or `multiplex` (opt-in frame-aware Makera multi-controller + REST) |
+| `CARVERA_RELAY_MAX_CLIENTS` | `-relay-max-clients` | `4` | Maximum concurrent TCP clients when `CARVERA_RELAY_MODE=multiplex` |
+| `CARVERA_FEATURES` | `-features` | `""` | Optional feature-flag overrides (e.g. `-baud_upgrade,-ls_hidden`); evaluated matrix is logged on connect. Currently `-baud_upgrade` and `-ls_hidden` gate runtime behavior; remaining flags are logged for upcoming API exposure |
 | `CARVERA_ADVERTISE_IP` | `-advertise-ip` | `""` | Host IP announced on the UDP `:3333` discovery beacon (required to enable beacon) |
 | `CARVERA_NAME` | `-name` | `Carvera_Bridge` | Machine name reported by `/api/v1/info` and the UDP beacon |
 | `CARVERA_SAFE_MODE` | `-safe-mode` | `true` | Block destructive console/MDI commands (`rm`, `mv`, `cp`, `mkdir`, `format`, `config-set`, `config-default`, `config-restore`, `reset`, `update`, `upload`, `download`) |

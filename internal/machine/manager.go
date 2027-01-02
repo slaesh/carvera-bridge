@@ -76,8 +76,13 @@ type Manager struct {
 	fwVer                 string
 	cachedAnchors         *AnchorsInfo
 	status                *protocol.MachineStatus
+	statusRawFrame        []byte
 	parserState           *protocol.ParserState
 	diagnoseState         *protocol.DiagnoseState
+	diagRawFrame          []byte
+	featureOverrides      map[string]FeatureOverride
+	multiplexRelayEnabled bool
+	normalInfoSubs        map[chan []byte]struct{}
 	idlePollCounter       int
 	consecutivePollMisses int
 	updatedAt             time.Time
@@ -96,9 +101,10 @@ func NewManager(tr transport.Transport, safeMode bool) *Manager {
 		safeMode:     safeMode,
 		settings:     st,
 		logs:         logs,
-		session:      protocol.NewSession(protocol.ProtoMakera),
-		relaySession: protocol.NewSession(protocol.ProtoMakera),
-		owner:        OwnerBridge,
+		session:        protocol.NewSession(protocol.ProtoMakera),
+		relaySession:   protocol.NewSession(protocol.ProtoMakera),
+		owner:          OwnerBridge,
+		normalInfoSubs: make(map[chan []byte]struct{}),
 	}
 }
 
@@ -243,10 +249,21 @@ func (m *Manager) connectLocked(ctx context.Context, preserveOwner bool) error {
 	}
 	m.pollDiagnoseLocked()
 
+	if feats := m.Features(); len(feats) > 0 {
+		m.Logf("info", "features: baud_upgrade=%t(%s) ls_hidden=%t(%s) hold_reject=%t(%s) ctrl_priority=%t(%s) wp_uart2_baud=%t(%s) multiplex_relay=%t(%s)",
+			feats[FeatureBaudUpgrade].Enabled, feats[FeatureBaudUpgrade].Source,
+			feats[FeatureLsHidden].Enabled, feats[FeatureLsHidden].Source,
+			feats[FeatureHoldReject].Enabled, feats[FeatureHoldReject].Source,
+			feats[FeatureCtrlPriority].Enabled, feats[FeatureCtrlPriority].Source,
+			feats[FeatureWPUart2Baud].Enabled, feats[FeatureWPUart2Baud].Source,
+			feats[FeatureMultiplexRelay].Enabled, feats[FeatureMultiplexRelay].Source,
+		)
+	}
+
 	m.mu.Lock()
 	targetBaud := m.targetBaud
 	m.mu.Unlock()
-	if targetBaud > 0 {
+	if targetBaud > 0 && !m.isFeatureExplicitlyDisabled(FeatureBaudUpgrade) {
 		oldBaud := m.CurrentBaud()
 		if err := m.negotiateBaudLocked(targetBaud); err != nil {
 			log.Printf("serial baud upgrade to %d skipped (%v); staying at %d", targetBaud, err, m.CurrentBaud())
@@ -320,6 +337,7 @@ func (m *Manager) verifyStatusAtCurrentBaudLocked() bool {
 			if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
 				m.mu.Lock()
 				m.status = &st
+				m.statusRawFrame = protocol.BuildFrame(protocol.PTypeStatusRes, []byte(msg.Text+"\r\n"))
 				m.updatedAt = time.Now().UTC()
 				m.mu.Unlock()
 				return true
@@ -332,6 +350,8 @@ func (m *Manager) verifyStatusAtCurrentBaudLocked() bool {
 func (m *Manager) Close() error {
 	m.mu.Lock()
 	m.connected = false
+	m.statusRawFrame = nil
+	m.diagRawFrame = nil
 	m.mu.Unlock()
 	return m.tr.Close()
 }
@@ -416,6 +436,8 @@ func (m *Manager) PollStatus() error {
 	if _, err := m.tr.Write(m.session.EncodeRealtime('?')); err != nil {
 		m.mu.Lock()
 		m.connected = false
+		m.statusRawFrame = nil
+		m.diagRawFrame = nil
 		m.consecutivePollMisses = 0
 		cb := m.onStatus
 		m.mu.Unlock()
@@ -430,27 +452,32 @@ func (m *Manager) PollStatus() error {
 	var polledState string
 	sawStatus := false
 	for _, msg := range msgs {
-		if msg.Kind == protocol.MessageLine && strings.Contains(msg.Text, "<") && strings.Contains(msg.Text, ">") {
-			if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
-				sawStatus = true
-				m.mu.Lock()
-				if m.parserState != nil {
-					ps := *m.parserState
-					st.ParserState = &ps
+		if msg.Kind == protocol.MessageLine {
+			if strings.Contains(msg.Text, "<") && strings.Contains(msg.Text, ">") {
+				if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
+					sawStatus = true
+					m.mu.Lock()
+					if m.parserState != nil {
+						ps := *m.parserState
+						st.ParserState = &ps
+					}
+					if m.diagnoseState != nil {
+						ds := *m.diagnoseState
+						st.Diagnose = &ds
+					}
+					m.status = &st
+					m.statusRawFrame = protocol.BuildFrame(protocol.PTypeStatusRes, []byte(msg.Text+"\r\n"))
+					m.updatedAt = time.Now().UTC()
+					m.consecutivePollMisses = 0
+					polledState = st.State
+					cb := m.onStatus
+					m.mu.Unlock()
+					if cb != nil {
+						cb(m.Snapshot())
+					}
 				}
-				if m.diagnoseState != nil {
-					ds := *m.diagnoseState
-					st.Diagnose = &ds
-				}
-				m.status = &st
-				m.updatedAt = time.Now().UTC()
-				m.consecutivePollMisses = 0
-				polledState = st.State
-				cb := m.onStatus
-				m.mu.Unlock()
-				if cb != nil {
-					cb(m.Snapshot())
-				}
+			} else if strings.TrimSpace(msg.Text) != "" {
+				m.broadcastNormalInfo(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte(msg.Text+"\r\n")))
 			}
 		}
 	}
@@ -466,6 +493,8 @@ func (m *Manager) PollStatus() error {
 		if isOwnerBridge && misses >= maxConsecutivePollMisses && stale {
 			m.mu.Lock()
 			m.connected = false
+			m.statusRawFrame = nil
+			m.diagRawFrame = nil
 			m.consecutivePollMisses = 0
 			cb := m.onStatus
 			m.mu.Unlock()
@@ -587,6 +616,7 @@ func (m *Manager) pollDiagnoseLocked() {
 		if ds, derr := protocol.ParseDiagnoseReport(l); derr == nil {
 			m.mu.Lock()
 			m.diagnoseState = &ds
+			m.diagRawFrame = protocol.BuildFrame(protocol.PTypeDiagRes, []byte(l+"\r\n"))
 			if m.status != nil {
 				cp := ds
 				m.status.Diagnose = &cp
@@ -641,7 +671,7 @@ func (m *Manager) listFilesInternal(dir string, includeHidden bool) ([]FileEntry
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	lsCmd := "ls -e -s "
-	if includeHidden {
+	if includeHidden && !m.isFeatureExplicitlyDisabled(FeatureLsHidden) {
 		lsCmd = "ls -e -a -s "
 	}
 	lines, err := m.execLoadCommandLocked(lsCmd+protocol.EscapePath(cleanDir), 2500*time.Millisecond)
@@ -1121,6 +1151,7 @@ func (m *Manager) ObserveRelayBytes(data []byte) {
 			if st, err := protocol.ParseStatusLine(msg.Text); err == nil {
 				m.mu.Lock()
 				m.status = &st
+				m.statusRawFrame = protocol.BuildFrame(protocol.PTypeStatusRes, []byte(msg.Text+"\r\n"))
 				m.updatedAt = time.Now().UTC()
 				cb := m.onStatus
 				m.mu.Unlock()

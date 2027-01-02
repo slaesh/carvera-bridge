@@ -102,6 +102,11 @@ func (d *FrameDecoder) Reset() {
 	d.packetData = d.packetData[:0]
 }
 
+// InFrame returns true when the decoder is currently mid-frame.
+func (d *FrameDecoder) InFrame() bool {
+	return d.state != stateWaitHeader
+}
+
 // Feed consumes raw bytes and returns every valid CRC-checked frame found.
 func (d *FrameDecoder) Feed(data []byte) []Frame {
 	var out []Frame
@@ -187,4 +192,57 @@ func EscapePath(path string) string {
 	normalized := strings.ReplaceAll(path, "\\", "/")
 	normalized = strings.ReplaceAll(normalized, " ", "\x01")
 	return EscapeCommand(normalized)
+}
+
+// IsLoadCommand returns true for Makera shell commands whose responses are framed
+// as PTYPE_LOAD_INFO (0x83) chunks terminated by PTYPE_LOAD_FINISH (0x84) / PTYPE_LOAD_ERROR (0x85).
+func IsLoadCommand(cmd string) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(cmd))
+	if trimmed == "" {
+		return false
+	}
+	fields := strings.Fields(trimmed)
+	switch fields[0] {
+	case "ls", "rm", "mv", "mkdir":
+		return true
+	case "wlan":
+		// Firmware only emits PTYPE_LOAD_FINISH/ERROR when -e is passed (SimpleShell.cpp).
+		for _, f := range fields[1:] {
+			if f == "-e" {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// IsConfigGetAllCommand returns true for `config-get-all` commands whose response streams
+// across multiple PTYPE_NORMAL_INFO (0x90) frames terminated by a raw EOT (0x04) byte.
+func IsConfigGetAllCommand(cmd string) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(cmd))
+	return trimmed == "config-get-all" || strings.HasPrefix(trimmed, "config-get-all ")
+}
+
+// IsBaudCommand returns true for runtime `baud ...` commands.
+func IsBaudCommand(cmd string) bool {
+	trimmed := strings.TrimSpace(strings.ToLower(cmd))
+	return trimmed == "baud" || strings.HasPrefix(trimmed, "baud ")
+}
+
+// IsDiagnoseCommand returns true for text `diagnose` requests.
+func IsDiagnoseCommand(cmd string) bool {
+	return strings.TrimSpace(strings.ToLower(cmd)) == "diagnose"
+}
+
+// IsTransferStartType returns true for client-initiated Makera binary transfer starts.
+// Note: 0xD1/0xE1/0xF1/0xF6 are initiated by firmware (RemoteTransfer/Player), not host clients.
+func IsTransferStartType(ptype byte) bool {
+	return ptype == PTypeFileStart
+}
+
+// IsTransferEndType returns true for Makera frame types that terminate a file transfer session.
+func IsTransferEndType(ptype byte) bool {
+	return ptype == PTypeFileEnd || ptype == PTypeFileCan
 }

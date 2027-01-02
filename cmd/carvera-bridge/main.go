@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -60,6 +61,9 @@ func main() {
 	allowInsecure := flag.Bool("allow-insecure", envOr("CARVERA_ALLOW_INSECURE", "false") == "true", "Allow starting without a Bearer token on a non-loopback address (NOT recommended)")
 	allowOrigin := flag.String("allow-origin", envOr("CARVERA_ALLOW_ORIGIN", ""), "Optional CORS Access-Control-Allow-Origin value (empty disables cross-origin headers)")
 	relayAddr := flag.String("relay", envOr("CARVERA_RELAY", ""), "Optional TCP relay address (e.g. :2222)")
+	relayMode := flag.String("relay-mode", envOr("CARVERA_RELAY_MODE", relay.ModeExclusive), "Relay mode: exclusive (default) or multiplex (opt-in)")
+	relayMaxClients := flag.Int("relay-max-clients", envIntOr("CARVERA_RELAY_MAX_CLIENTS", relay.DefaultMaxClients), "Max concurrent TCP clients in multiplex relay mode")
+	featuresSpec := flag.String("features", envOr("CARVERA_FEATURES", ""), "Optional feature flag overrides (e.g. +ls_hidden,-baud_upgrade)")
 	advertiseIP := flag.String("advertise-ip", envOr("CARVERA_ADVERTISE_IP", ""), "IP announced on UDP 3333 beacon")
 	beaconName := flag.String("name", envOr("CARVERA_NAME", "Carvera_Bridge"), "Machine name announced on UDP beacon")
 	safeMode := flag.Bool("safe-mode", envOr("CARVERA_SAFE_MODE", "true") != "false", "Block destructive MDI commands")
@@ -124,6 +128,13 @@ func main() {
 	defs.ParserStatePollEnabled = *parserStatePoll
 	defs.LogLevel = *logLevel
 	mgr.SetSettingsStore(machine.NewSettingsStore(defs, *settingsFile))
+	if *featuresSpec != "" {
+		overrides, ferr := machine.ParseFeatureOverrides(*featuresSpec)
+		if ferr != nil {
+			log.Fatalf("invalid CARVERA_FEATURES: %v", ferr)
+		}
+		mgr.SetFeatureOverrides(overrides)
+	}
 	if *serialTargetBaud > 0 {
 		mgr.SetTargetBaud(*serialTargetBaud)
 	}
@@ -154,13 +165,22 @@ func main() {
 
 	var relaySrv *relay.Server
 	if *relayAddr != "" {
+		mode := strings.ToLower(strings.TrimSpace(*relayMode))
+		if mode != "" && mode != relay.ModeExclusive && mode != relay.ModeMultiplex {
+			log.Fatalf("invalid CARVERA_RELAY_MODE %q: expected %q or %q", *relayMode, relay.ModeExclusive, relay.ModeMultiplex)
+		}
 		udpPort := 0
 		if *advertiseIP != "" {
 			udpPort = 3333
 		}
 		relaySrv = relay.NewServer(mgr, *relayAddr, *beaconName, *advertiseIP, udpPort)
+		relaySrv.SetMode(mode, *relayMaxClients)
 		go func() {
-			log.Printf("TCP controller relay listening on %s", *relayAddr)
+			if relaySrv.Mode() == relay.ModeMultiplex {
+				log.Printf("TCP controller relay listening on %s (mode=%s, maxClients=%d)", *relayAddr, relaySrv.Mode(), relaySrv.MaxClients())
+			} else {
+				log.Printf("TCP controller relay listening on %s (mode=%s)", *relayAddr, relaySrv.Mode())
+			}
 			if err := relaySrv.Run(ctx); err != nil {
 				log.Printf("relay error: %v", err)
 			}

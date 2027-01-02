@@ -5,13 +5,23 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/slaesh/carvera-bridge/internal/machine"
 )
 
-// Server exposes a transparent TCP :2222 proxy and UDP :3333 discovery beacon
+const (
+	// ModeExclusive preserves the legacy single-client transparent TCP proxy behavior (default).
+	ModeExclusive = "exclusive"
+	// ModeMultiplex enables the frame-aware Makera multiplexing relay for concurrent controllers + REST.
+	ModeMultiplex = "multiplex"
+	// DefaultMaxClients is the default concurrent controller limit in multiplex mode.
+	DefaultMaxClients = 4
+)
+
+// Server exposes a TCP :2222 proxy and UDP :3333 discovery beacon
 // so desktop Carvera Controllers discover the USB-attached machine on LAN.
 type Server struct {
 	mgr         *machine.Manager
@@ -19,6 +29,8 @@ type Server struct {
 	beaconName  string
 	advertiseIP string
 	udpPort     int
+	mode        string
+	maxClients  int
 	clients     atomic.Int32
 }
 
@@ -29,8 +41,34 @@ func NewServer(mgr *machine.Manager, tcpAddr, beaconName, advertiseIP string, ud
 		beaconName:  beaconName,
 		advertiseIP: advertiseIP,
 		udpPort:     udpPort,
+		mode:        ModeExclusive,
+		maxClients:  DefaultMaxClients,
 	}
 }
+
+// SetMode configures the relay operating mode ("exclusive" or "multiplex") and client limit.
+func (s *Server) SetMode(mode string, maxClients int) {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case ModeMultiplex:
+		s.mode = ModeMultiplex
+	default:
+		s.mode = ModeExclusive
+	}
+	if maxClients > 0 {
+		s.maxClients = maxClients
+	} else {
+		s.maxClients = DefaultMaxClients
+	}
+	if s.mgr != nil {
+		s.mgr.SetMultiplexRelayEnabled(s.mode == ModeMultiplex)
+	}
+}
+
+// Mode returns the active relay operating mode.
+func (s *Server) Mode() string { return s.mode }
+
+// MaxClients returns the effective maximum concurrent client count for multiplex mode.
+func (s *Server) MaxClients() int { return s.maxClients }
 
 func (s *Server) ClientCount() int { return int(s.clients.Load()) }
 
@@ -61,6 +99,10 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) handleClient(conn net.Conn) {
+	if s.mode == ModeMultiplex {
+		s.handleMultiplexClient(conn)
+		return
+	}
 	defer conn.Close()
 	remote := conn.RemoteAddr().String()
 	tr, release, err := s.mgr.AcquireForRelay()
@@ -76,22 +118,7 @@ func (s *Server) handleClient(conn net.Conn) {
 	var txBytes, rxBytes atomic.Int64
 	done := make(chan string, 2)
 	stopStats := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(5 * time.Second)
-		defer ticker.Stop()
-		var lastTx, lastRx int64
-		for {
-			select {
-			case <-stopStats:
-				return
-			case <-ticker.C:
-				tx := txBytes.Load()
-				rx := rxBytes.Load()
-				log.Printf("relay stats %s: +tx=%dB +rx=%dB (total tx=%dB rx=%dB)", remote, tx-lastTx, rx-lastRx, tx, rx)
-				lastTx, lastRx = tx, rx
-			}
-		}
-	}()
+	go s.logStatsLoop(remote, &txBytes, &rxBytes, stopStats)
 	go func() {
 		buf := make([]byte, 4096)
 		for {
@@ -137,6 +164,23 @@ func (s *Server) handleClient(conn net.Conn) {
 	log.Printf("relay client disconnected: %s (tx=%dB rx=%dB, %s)", remote, txBytes.Load(), rxBytes.Load(), reason)
 }
 
+func (s *Server) logStatsLoop(remote string, txBytes, rxBytes *atomic.Int64, stop <-chan struct{}) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	var lastTx, lastRx int64
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			tx := txBytes.Load()
+			rx := rxBytes.Load()
+			log.Printf("relay stats %s: +tx=%dB +rx=%dB (total tx=%dB rx=%dB)", remote, tx-lastTx, rx-lastRx, tx, rx)
+			lastTx, lastRx = tx, rx
+		}
+	}
+}
+
 func (s *Server) beaconLoop(ctx context.Context) {
 	addr := &net.UDPAddr{IP: net.IPv4bcast, Port: s.udpPort}
 	conn, err := net.DialUDP("udp4", nil, addr)
@@ -152,7 +196,11 @@ func (s *Server) beaconLoop(ctx context.Context) {
 			return
 		case <-ticker.C:
 			busy := 0
-			if s.clients.Load() > 0 {
+			if s.mode == ModeMultiplex {
+				if int(s.clients.Load()) >= s.maxClients {
+					busy = 1
+				}
+			} else if s.clients.Load() > 0 {
 				busy = 1
 			}
 			relayPort := "2222"
