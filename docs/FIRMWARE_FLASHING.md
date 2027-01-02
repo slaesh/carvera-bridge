@@ -6,6 +6,20 @@
 > - Ensure the spindle is off, no job is running, and you have a known-good backup (e.g. via `POST /api/v1/backup`) before flashing.
 > - Never disconnect power during the bootloader flash window (~8–15 s after reboot).
 
+## Automated via REST API
+
+`carvera-bridge` provides a dedicated endpoint that runs the full backup → stage (`/sd/firmware.new`) → read-back byte/MD5/SHA-256 verification → atomic swap (`firmware.bin` → `firmware.old`) → `reset` + reconnect flow automatically:
+
+```bash
+curl -sS -X POST \
+  -H "Authorization: Bearer <CARVERA_TOKEN>" \
+  -H "Content-Type: application/octet-stream" \
+  --data-binary @FIRMWARE_COMBINED.BIN \
+  "http://<bridge-host>:8080/api/v1/firmware/update?confirm=true&expectedMd5=<md5>"
+```
+
+When `CARVERA_SAFE_MODE=true`, `?confirm=true` is required for this endpoint (`403` otherwise). The manual steps below remain valid for troubleshooting.
+
 ## 1. Build (Docker `ubuntu:24.04`)
 
 Point `/src` at your local checkout of `Carvera_Community_Firmware` (with the ARM GCC toolchain available in `PATH`):

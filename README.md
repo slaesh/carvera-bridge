@@ -115,6 +115,7 @@ Key endpoints:
 - `GET /api/v1/events` — Server-Sent Events (`text/event-stream`) live status stream
 - `GET /api/v1/files`, `POST /api/v1/files/upload`, `GET /api/v1/files/uploads/{id}`, `POST /api/v1/files/mkdir`, `DELETE /api/v1/files`, `GET /api/v1/files/download`
 - `POST /api/v1/backup`, `GET /api/v1/backups`, `GET /api/v1/backups/{id}`, `GET /api/v1/backups/{id}/download`
+- `POST /api/v1/firmware/update`, `GET /api/v1/firmware/updates`, `GET /api/v1/firmware/updates/{id}` — staged upload, read-back MD5/SHA-256 verification, optional pre-update backup (`backup=true`), atomic swap (`firmware.bin` → `firmware.old`), optional `reset=true` + reconnect wait (requires `?confirm=true` when Safe Mode is enabled)
 - `POST /api/v1/job/play`, `POST /api/v1/job/pause`, `POST /api/v1/job/resume`, `POST /api/v1/job/abort`
 - `POST /api/v1/control/override`, `POST /api/v1/mdi`, `GET/PATCH /api/v1/settings`, `GET /api/v1/logs`
 

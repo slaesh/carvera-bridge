@@ -21,10 +21,31 @@ const (
 
 // Defines values for BridgeLogLevel.
 const (
-	Debug BridgeLogLevel = "debug"
-	Error BridgeLogLevel = "error"
-	Info  BridgeLogLevel = "info"
-	Warn  BridgeLogLevel = "warn"
+	BridgeLogLevelDebug BridgeLogLevel = "debug"
+	BridgeLogLevelError BridgeLogLevel = "error"
+	BridgeLogLevelInfo  BridgeLogLevel = "info"
+	BridgeLogLevelWarn  BridgeLogLevel = "warn"
+)
+
+// Defines values for FirmwareUpdatePhase.
+const (
+	FirmwareUpdatePhaseBackup       FirmwareUpdatePhase = "backup"
+	FirmwareUpdatePhaseDone         FirmwareUpdatePhase = "done"
+	FirmwareUpdatePhaseFailed       FirmwareUpdatePhase = "failed"
+	FirmwareUpdatePhaseQueued       FirmwareUpdatePhase = "queued"
+	FirmwareUpdatePhaseReconnecting FirmwareUpdatePhase = "reconnecting"
+	FirmwareUpdatePhaseResetting    FirmwareUpdatePhase = "resetting"
+	FirmwareUpdatePhaseSwapping     FirmwareUpdatePhase = "swapping"
+	FirmwareUpdatePhaseUploading    FirmwareUpdatePhase = "uploading"
+	FirmwareUpdatePhaseVerifying    FirmwareUpdatePhase = "verifying"
+)
+
+// Defines values for FirmwareUpdateStatus.
+const (
+	Completed FirmwareUpdateStatus = "completed"
+	Failed    FirmwareUpdateStatus = "failed"
+	Pending   FirmwareUpdateStatus = "pending"
+	Running   FirmwareUpdateStatus = "running"
 )
 
 // Defines values for OverrideTarget.
@@ -205,6 +226,35 @@ type FirmwareConfigResponse struct {
 	Entries map[string]string `json:"entries"`
 	Updated *[]string         `json:"updated,omitempty"`
 }
+
+// FirmwareUpdateJob defines model for FirmwareUpdateJob.
+type FirmwareUpdateJob struct {
+	BackupJobId     *string              `json:"backupJobId,omitempty"`
+	Error           *string              `json:"error,omitempty"`
+	FinishedAt      *time.Time           `json:"finishedAt,omitempty"`
+	Id              string               `json:"id"`
+	Md5             *string              `json:"md5,omitempty"`
+	NewVersion      *string              `json:"newVersion,omitempty"`
+	Phase           FirmwareUpdatePhase  `json:"phase"`
+	PreviousVersion *string              `json:"previousVersion,omitempty"`
+	ProgressPct     int                  `json:"progressPct"`
+	Sha256          *string              `json:"sha256,omitempty"`
+	SizeBytes       int64                `json:"sizeBytes"`
+	StartedAt       time.Time            `json:"startedAt"`
+	Status          FirmwareUpdateStatus `json:"status"`
+	Verified        bool                 `json:"verified"`
+}
+
+// FirmwareUpdateListResponse defines model for FirmwareUpdateListResponse.
+type FirmwareUpdateListResponse struct {
+	Jobs []FirmwareUpdateJob `json:"jobs"`
+}
+
+// FirmwareUpdatePhase defines model for FirmwareUpdatePhase.
+type FirmwareUpdatePhase string
+
+// FirmwareUpdateStatus defines model for FirmwareUpdateStatus.
+type FirmwareUpdateStatus string
 
 // HealthResponse defines model for HealthResponse.
 type HealthResponse struct {
@@ -443,6 +493,27 @@ type UploadFileParams struct {
 
 	// Async If true, returns 202 Accepted with an UploadJob for live XMODEM progress polling
 	Async *bool `form:"async,omitempty" json:"async,omitempty"`
+}
+
+// UpdateFirmwareParams defines parameters for UpdateFirmware.
+type UpdateFirmwareParams struct {
+	// Async Run update asynchronously as a background job (default true). Set false to wait for completion.
+	Async *bool `form:"async,omitempty" json:"async,omitempty"`
+
+	// Backup Create a backup ZIP via the backup store before touching `/sd/firmware.bin` (default true).
+	Backup *bool `form:"backup,omitempty" json:"backup,omitempty"`
+
+	// Reset Send `reset` after swapping `/sd/firmware.bin` and wait for reconnect (default true).
+	Reset *bool `form:"reset,omitempty" json:"reset,omitempty"`
+
+	// Confirm Required (`true`) when Safe Mode is enabled on the bridge.
+	Confirm *bool `form:"confirm,omitempty" json:"confirm,omitempty"`
+
+	// ExpectedMd5 Optional 32-char lowercase hex MD5 verified against both uploaded and read-back bytes.
+	ExpectedMd5 *string `form:"expectedMd5,omitempty" json:"expectedMd5,omitempty"`
+
+	// ExpectedSha256 Optional 64-char lowercase hex SHA-256 verified against both uploaded and read-back bytes.
+	ExpectedSha256 *string `form:"expectedSha256,omitempty" json:"expectedSha256,omitempty"`
 }
 
 // GetLogsParams defines parameters for GetLogs.

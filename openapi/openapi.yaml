@@ -471,6 +471,136 @@ paths:
         "409":
           $ref: "#/components/responses/ConflictResponse"
 
+  /api/v1/firmware/update:
+    post:
+      operationId: updateFirmware
+      tags: [firmware]
+      summary: Upload, verify, atomically install, and optionally flash firmware.bin
+      description: >
+        Uploads the binary to `/sd/firmware.new`, reads it back to verify exact byte/MD5/SHA-256
+        match, optionally creates a pre-update backup ZIP, swaps `/sd/firmware.bin` -> `/sd/firmware.old`
+        and `/sd/firmware.new` -> `/sd/firmware.bin`, and optionally sends `reset` and waits for reconnect.
+        When Safe Mode is enabled on the bridge, `confirm=true` is required.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: async
+          in: query
+          required: false
+          description: Run update asynchronously as a background job (default true). Set false to wait for completion.
+          schema:
+            type: boolean
+            default: true
+        - name: backup
+          in: query
+          required: false
+          description: Create a backup ZIP via the backup store before touching `/sd/firmware.bin` (default true).
+          schema:
+            type: boolean
+            default: true
+        - name: reset
+          in: query
+          required: false
+          description: Send `reset` after swapping `/sd/firmware.bin` and wait for reconnect (default true).
+          schema:
+            type: boolean
+            default: true
+        - name: confirm
+          in: query
+          required: false
+          description: Required (`true`) when Safe Mode is enabled on the bridge.
+          schema:
+            type: boolean
+            default: false
+        - name: expectedMd5
+          in: query
+          required: false
+          description: Optional 32-char lowercase hex MD5 verified against both uploaded and read-back bytes.
+          schema:
+            type: string
+        - name: expectedSha256
+          in: query
+          required: false
+          description: Optional 64-char lowercase hex SHA-256 verified against both uploaded and read-back bytes.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: Completed firmware update job (when async=false)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FirmwareUpdateJob"
+        "202":
+          description: Asynchronous firmware update job queued/started (default when async=true)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FirmwareUpdateJob"
+        "400":
+          $ref: "#/components/responses/ErrorResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "403":
+          $ref: "#/components/responses/ErrorResponse"
+        "409":
+          $ref: "#/components/responses/ConflictResponse"
+        "413":
+          $ref: "#/components/responses/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/ErrorResponse"
+        "503":
+          $ref: "#/components/responses/UnavailableResponse"
+
+  /api/v1/firmware/updates:
+    get:
+      operationId: listFirmwareUpdates
+      tags: [firmware]
+      summary: List recent firmware update jobs
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: Recent firmware update jobs (newest first)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FirmwareUpdateListResponse"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+
+  /api/v1/firmware/updates/{id}:
+    get:
+      operationId: getFirmwareUpdate
+      tags: [firmware]
+      summary: Get status of a firmware update job
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Firmware update job status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FirmwareUpdateJob"
+        "401":
+          $ref: "#/components/responses/UnauthorizedResponse"
+        "404":
+          $ref: "#/components/responses/ErrorResponse"
+
   /api/v1/job/play:
     post:
       operationId: playJob
@@ -1240,6 +1370,61 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/BackupJob"
+
+    FirmwareUpdateStatus:
+      type: string
+      enum: [pending, running, completed, failed]
+
+    FirmwareUpdatePhase:
+      type: string
+      enum: [queued, backup, uploading, verifying, swapping, resetting, reconnecting, done, failed]
+
+    FirmwareUpdateJob:
+      type: object
+      required: [id, status, phase, startedAt, sizeBytes, verified, progressPct]
+      properties:
+        id:
+          type: string
+        status:
+          $ref: "#/components/schemas/FirmwareUpdateStatus"
+        phase:
+          $ref: "#/components/schemas/FirmwareUpdatePhase"
+        startedAt:
+          type: string
+          format: date-time
+        finishedAt:
+          type: string
+          format: date-time
+        sizeBytes:
+          type: integer
+          format: int64
+        md5:
+          type: string
+        sha256:
+          type: string
+        verified:
+          type: boolean
+        backupJobId:
+          type: string
+        previousVersion:
+          type: string
+        newVersion:
+          type: string
+        progressPct:
+          type: integer
+          minimum: 0
+          maximum: 100
+        error:
+          type: string
+
+    FirmwareUpdateListResponse:
+      type: object
+      required: [jobs]
+      properties:
+        jobs:
+          type: array
+          items:
+            $ref: "#/components/schemas/FirmwareUpdateJob"
 
     AnchorPoint:
       type: object

@@ -86,6 +86,29 @@ func newBackupID() string {
 
 // Start creates and starts an asynchronous backup job using mgr.
 func (s *BackupStore) Start(mgr *Manager) (BackupJobRecord, error) {
+	initial, err := s.createJob(mgr)
+	if err != nil {
+		return BackupJobRecord{}, err
+	}
+	go s.run(mgr, initial.ID)
+	return initial, nil
+}
+
+// RunSync creates and runs a backup job synchronously, recording it in the store.
+func (s *BackupStore) RunSync(mgr *Manager) (BackupJobRecord, error) {
+	initial, err := s.createJob(mgr)
+	if err != nil {
+		return BackupJobRecord{}, err
+	}
+	s.run(mgr, initial.ID)
+	final, _ := s.Get(initial.ID)
+	if final.Status == BackupStatusFailed {
+		return final, errors.New(final.Error)
+	}
+	return final, nil
+}
+
+func (s *BackupStore) createJob(mgr *Manager) (BackupJobRecord, error) {
 	if err := mgr.checkWritable(); err != nil {
 		return BackupJobRecord{}, err
 	}
@@ -108,8 +131,6 @@ func (s *BackupStore) Start(mgr *Manager) (BackupJobRecord, error) {
 	s.pruneLocked()
 	initial := rec.clone()
 	s.mu.Unlock()
-
-	go s.run(mgr, id)
 	return initial, nil
 }
 
