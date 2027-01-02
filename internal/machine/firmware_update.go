@@ -263,10 +263,11 @@ func (m *Manager) InstallFirmware(
 
 	// 4. Issue `reset`, wait past the firmware's 3s reset delay + bootloader window,
 	//    then reconnect and actively verify `version` + `?` status respond.
+	//    Keep opMu + OwnerTransfer held continuously so the background reconnect loop,
+	//    TCP relay clients, and REST calls cannot touch the port during reboot/flashing.
 	emit(FirmwarePhaseResetting, 0)
 	m.Logf("info", "firmware update: sending reset command")
 	_, _ = m.execCommandLocked("reset", 1000*time.Millisecond)
-	releaseOwner()
 
 	emit(FirmwarePhaseReconnecting, 0)
 	_ = m.Close()
@@ -288,20 +289,19 @@ func (m *Manager) InstallFirmware(
 	for time.Now().Before(deadline) {
 		attempt++
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		lastErr = m.Connect(ctx)
+		lastErr = m.connectLocked(ctx, true)
 		cancel()
 		if lastErr == nil {
-			// FTDI USB tty never vanishes during LPC1768 reboot, and Connect() tolerates
+			// FTDI USB tty never vanishes during LPC1768 reboot, and connectLocked tolerates
 			// probe failures — actively verify the new firmware responds to `version` and `?`.
-			ver := m.verifyFirmwareAlive()
+			ver := m.verifyFirmwareAliveLocked()
 			if ver != "" {
-				if err := m.PollStatus(); err == nil {
+				if m.verifyStatusAtCurrentBaudLocked() {
 					m.Logf("info", "firmware update: reconnected after reset on attempt %d (fw=%s)", attempt, ver)
 					emit(FirmwarePhaseDone, 100)
 					return ver, nil
-				} else {
-					lastErr = err
 				}
+				lastErr = errors.New("firmware did not answer status query (?) after reset")
 			} else {
 				lastErr = errors.New("firmware did not answer version query after reset")
 			}
@@ -316,12 +316,7 @@ func (m *Manager) InstallFirmware(
 	return "", fmt.Errorf("firmware flashed to %s, but reconnect timed out after %s: %w", FirmwareTargetPath, waitDur, lastErr)
 }
 
-func (m *Manager) verifyFirmwareAlive() string {
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-	if err := m.checkWritable(); err != nil {
-		return ""
-	}
+func (m *Manager) verifyFirmwareAliveLocked() string {
 	lines, err := m.execCommandLocked("version", 1500*time.Millisecond)
 	if err != nil {
 		return ""

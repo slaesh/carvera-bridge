@@ -574,29 +574,49 @@ func toFirmwareUpdateJobDTO(r machine.FirmwareUpdateRecord) generated.FirmwareUp
 	return job
 }
 
-func parseBoolQueryDefault(r *http.Request, key string, def bool) bool {
+func parseBoolQueryDefault(r *http.Request, key string, def bool) (bool, error) {
 	raw := strings.ToLower(strings.TrimSpace(r.URL.Query().Get(key)))
 	switch raw {
+	case "":
+		return def, nil
 	case "true", "1", "yes":
-		return true
+		return true, nil
 	case "false", "0", "no":
-		return false
+		return false, nil
 	default:
-		return def
+		return false, fmt.Errorf("invalid boolean value %q for query parameter %q", raw, key)
 	}
 }
 
 func (s *Server) handleUpdateFirmware(w http.ResponseWriter, r *http.Request) {
-	confirm := parseBoolQueryDefault(r, "confirm", false)
+	confirm, err := parseBoolQueryDefault(r, "confirm", false)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
 	if s.mgr.SafeMode() && !confirm {
 		writeError(w, http.StatusForbidden, "forbidden", "safe mode is enabled; pass ?confirm=true to update firmware")
 		return
 	}
 
-	isAsync := parseBoolQueryDefault(r, "async", true)
+	isAsync, err := parseBoolQueryDefault(r, "async", true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	doBackup, err := parseBoolQueryDefault(r, "backup", true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	doReset, err := parseBoolQueryDefault(r, "reset", true)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
 	opts := machine.FirmwareUpdateOptions{
-		Backup:         parseBoolQueryDefault(r, "backup", true),
-		Reset:          parseBoolQueryDefault(r, "reset", true),
+		Backup:         doBackup,
+		Reset:          doReset,
 		ExpectedMD5:    strings.TrimSpace(r.URL.Query().Get("expectedMd5")),
 		ExpectedSHA256: strings.TrimSpace(r.URL.Query().Get("expectedSha256")),
 	}

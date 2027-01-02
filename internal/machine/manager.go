@@ -187,6 +187,21 @@ func (m *Manager) TransportAddress() string { return m.tr.Address() }
 func (m *Manager) Connect(ctx context.Context) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	return m.connectLocked(ctx, false)
+}
+
+func (m *Manager) connectLocked(ctx context.Context, preserveOwner bool) error {
+	if !preserveOwner {
+		m.mu.Lock()
+		owner := m.owner
+		m.mu.Unlock()
+		if owner == OwnerRelay {
+			return ErrBusyRelay
+		}
+		if owner == OwnerTransfer {
+			return ErrBusyXfer
+		}
+	}
 	if err := m.tr.Open(ctx); err != nil {
 		m.mu.Lock()
 		m.connected = false
@@ -194,12 +209,18 @@ func (m *Manager) Connect(ctx context.Context) error {
 		return err
 	}
 	m.mu.Lock()
-	if m.owner == OwnerRelay {
-		m.mu.Unlock()
-		return ErrBusyRelay
+	if !preserveOwner {
+		if m.owner == OwnerRelay {
+			m.mu.Unlock()
+			return ErrBusyRelay
+		}
+		if m.owner == OwnerTransfer {
+			m.mu.Unlock()
+			return ErrBusyXfer
+		}
+		m.owner = OwnerBridge
 	}
 	m.connected = true
-	m.owner = OwnerBridge
 	m.consecutivePollMisses = 0
 	m.session.ResetParser()
 	cfg := m.settings.Get()

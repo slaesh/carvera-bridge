@@ -72,10 +72,14 @@ func TestFirmwareUpdateSafeModeChecksumAndAsyncLifecycle(t *testing.T) {
 		t.Fatalf("expected 403 without confirm=true in safe mode, got %d (%s)", res.Code, res.Body.String())
 	}
 
-	// 2. Bad expectedMd5 rejects before touching SD card.
+	// 2. Bad expectedMd5 and invalid bool query param reject before touching SD card.
 	res = doReq(http.MethodPost, "/api/v1/firmware/update?confirm=true&expectedMd5=00000000000000000000000000000000", newFW)
 	if res.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on bad expectedMd5, got %d (%s)", res.Code, res.Body.String())
+	}
+	res = doReq(http.MethodPost, "/api/v1/firmware/update?confirm=true&reset=flase", newFW)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid bool query param reset=flase, got %d (%s)", res.Code, res.Body.String())
 	}
 
 	// 3. Async update with backup=true, reset=true, valid expectedMd5 & expectedSha256.
