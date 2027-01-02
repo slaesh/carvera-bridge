@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.0](https://github.com/slaesh/carvera-bridge/compare/carvera-bridge-v0.2.0...carvera-bridge-v0.3.0) (2027-01-02)
+
+
+### Features
+
+* add firmware feature-flag matrix and opt-in multiplex relay ([#4](https://github.com/slaesh/carvera-bridge/issues/4)) ([ac85e76](https://github.com/slaesh/carvera-bridge/commit/ac85e76b0bb06498d9fd54b7585b534acf0a4515))
+* **api:** add firmware update endpoint with backup, read-back verification, and reset ([#5](https://github.com/slaesh/carvera-bridge/issues/5)) ([8c0fd5b](https://github.com/slaesh/carvera-bridge/commit/8c0fd5bed539f4df77a63b7edaf614da99e4b79b))
+
+
+### Bug Fixes
+
+* **mdi:** use 250ms fast-return wait for motion commands so PollStatus stays responsive ([39b44f1](https://github.com/slaesh/carvera-bridge/commit/39b44f1ea3ef1ccfd927f562c0047732afa12e07))
+* prioritize pause/resume and return 409 machine_in_hold during Hold ([705cc8d](https://github.com/slaesh/carvera-bridge/commit/705cc8d65cd2de5365e6fcf5f119a3b43dcb1670))
+
 ## [0.2.0](https://github.com/slaesh/carvera-bridge/compare/carvera-bridge-v0.1.0...carvera-bridge-v0.2.0) (2026-12-29)
 
 
