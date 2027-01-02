@@ -284,7 +284,7 @@ func (s *CarveraServer) handleTextCmd(c net.Conn, cmd string) {
 	case strings.HasPrefix(cmd, "mv "):
 		fields := strings.Fields(strings.TrimPrefix(cmd, "mv "))
 		if len(fields) != 2 {
-			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("error: invalid mv\n")))
+			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeLoadError, []byte("invalid mv\r\n")))
 			return
 		}
 		src, dst := unescapePath(fields[0]), unescapePath(fields[1])
@@ -292,18 +292,18 @@ func (s *CarveraServer) handleTextCmd(c net.Conn, cmd string) {
 		data, ok := s.files[src]
 		if !ok {
 			s.mu.Unlock()
-			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("error: no such file\n")))
+			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeLoadError, []byte("no such file\r\n")))
 			return
 		}
 		if _, exists := s.files[dst]; exists {
 			s.mu.Unlock()
-			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("error: destination exists\n")))
+			_, _ = c.Write(protocol.BuildFrame(protocol.PTypeLoadError, []byte("destination exists\r\n")))
 			return
 		}
 		s.files[dst] = data
 		delete(s.files, src)
 		s.mu.Unlock()
-		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ok\n")))
+		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeLoadFinish, nil))
 	case cmd == "reset":
 		_, _ = c.Write(protocol.BuildFrame(protocol.PTypeNormalInfo, []byte("ok\n")))
 	case strings.HasPrefix(cmd, "play "):

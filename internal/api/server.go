@@ -624,10 +624,8 @@ func (s *Server) handleUpdateFirmware(w http.ResponseWriter, r *http.Request) {
 
 	rec, err := s.firmwareUpdates.RunSync(s.mgr, s.backups, data, opts)
 	if err != nil {
-		// If a job record was created and ran, return its error status via writeDomainError
-		// when no job ran, otherwise return 500/400 with the detailed failure.
 		if rec.ID != "" {
-			writeError(w, http.StatusBadRequest, "firmware_update_failed", err.Error())
+			writeError(w, http.StatusInternalServerError, "firmware_update_failed", fmt.Sprintf("%s (job=%s)", err.Error(), rec.ID))
 			return
 		}
 		writeDomainError(w, err)

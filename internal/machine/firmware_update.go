@@ -42,14 +42,14 @@ const (
 	MaxFirmwareBytes = 1 << 20
 
 	maxStoredFirmwareJobs = 20
+	defaultPostResetDelay = 5 * time.Second
 	defaultReconnectWait  = 60 * time.Second
 )
 
 var (
-	ErrFirmwareNotFound = errors.New("firmware update job not found")
-	ErrFirmwareNotIdle  = errors.New("machine must be Idle before updating firmware")
-	ErrFirmwareVerify   = errors.New("firmware read-back verification failed")
-	ErrFirmwareInvalid  = errors.New("invalid firmware image or checksum")
+	ErrFirmwareNotIdle = errors.New("machine must be Idle before updating firmware")
+	ErrFirmwareVerify  = errors.New("firmware read-back verification failed")
+	ErrFirmwareInvalid = errors.New("invalid firmware image or checksum")
 )
 
 type FirmwareUpdateOptions struct {
@@ -57,6 +57,7 @@ type FirmwareUpdateOptions struct {
 	Reset            bool
 	ExpectedMD5      string
 	ExpectedSHA256   string
+	PostResetDelay   time.Duration
 	ReconnectTimeout time.Duration
 }
 
@@ -101,8 +102,20 @@ func (m *Manager) checkIdleForFirmwareUpdate() error {
 	m.mu.Lock()
 	st := m.status
 	m.mu.Unlock()
-	if st != nil && st.State != "" && !strings.EqualFold(st.State, "Idle") {
-		return fmt.Errorf("%w (current state: %s)", ErrFirmwareNotIdle, st.State)
+	if st == nil || st.State == "" {
+		if err := m.PollStatus(); err != nil {
+			return fmt.Errorf("%w (could not determine machine state: %v)", ErrFirmwareNotIdle, err)
+		}
+		m.mu.Lock()
+		st = m.status
+		m.mu.Unlock()
+	}
+	if st == nil || st.State == "" || !strings.EqualFold(st.State, "Idle") {
+		state := "unknown"
+		if st != nil && st.State != "" {
+			state = st.State
+		}
+		return fmt.Errorf("%w (current state: %s)", ErrFirmwareNotIdle, state)
 	}
 	return nil
 }
@@ -155,9 +168,35 @@ func (m *Manager) InstallFirmware(
 		return "", err
 	}
 
+	// Hold opMu and OwnerTransfer atomically across upload -> verify -> swap -> reset
+	// so no relay client or REST command can interleave mid-flash.
+	m.opMu.Lock()
+	if err := m.checkWritable(); err != nil {
+		m.opMu.Unlock()
+		return "", err
+	}
+	m.mu.Lock()
+	m.owner = OwnerTransfer
+	m.mu.Unlock()
+	released := false
+	releaseOwner := func() {
+		if released {
+			return
+		}
+		released = true
+		m.drainAndResetLocked()
+		m.mu.Lock()
+		if m.owner == OwnerTransfer {
+			m.owner = OwnerBridge
+		}
+		m.mu.Unlock()
+		m.opMu.Unlock()
+	}
+	defer releaseOwner()
+
 	// 1. Upload to staging path (/sd/firmware.new)
 	emit(FirmwarePhaseUploading, 0)
-	if err := m.uploadRawSD(FirmwareStagingPath, data, func(sent, total int) {
+	if err := m.uploadRawSDLocked(FirmwareStagingPath, data, func(sent, total int) {
 		pct := 0
 		if total > 0 {
 			pct = (sent * 100) / total
@@ -173,9 +212,9 @@ func (m *Manager) InstallFirmware(
 	// 2. Read back /sd/firmware.new and verify exact bytes + hashes.
 	//    Never touch /sd/firmware.bin if verification fails.
 	emit(FirmwarePhaseVerifying, 0)
-	readBack, err := m.DownloadFile(FirmwareStagingPath)
+	readBack, err := m.downloadRawSDLocked(FirmwareStagingPath)
 	if err != nil {
-		m.bestEffortRemoveSD(FirmwareStagingPath)
+		m.bestEffortRemoveSDLocked(FirmwareStagingPath)
 		return "", fmt.Errorf("read-back %s: %w", FirmwareStagingPath, err)
 	}
 	rbMD5Sum := md5.Sum(readBack)
@@ -183,7 +222,7 @@ func (m *Manager) InstallFirmware(
 	rbSHASum := sha256.Sum256(readBack)
 	rbSHA := hex.EncodeToString(rbSHASum[:])
 	if len(readBack) != len(data) || !bytes.Equal(readBack, data) || rbMD5 != md5Hex || rbSHA != shaHex {
-		m.bestEffortRemoveSD(FirmwareStagingPath)
+		m.bestEffortRemoveSDLocked(FirmwareStagingPath)
 		return "", fmt.Errorf("%w: uploaded %dB (md5=%s) != read-back %dB (md5=%s)",
 			ErrFirmwareVerify, len(data), md5Hex, len(readBack), rbMD5)
 	}
@@ -194,27 +233,36 @@ func (m *Manager) InstallFirmware(
 
 	// 3. Swap: remove old .old, move current firmware.bin -> firmware.old, move firmware.new -> firmware.bin.
 	//    Smoothieware FATFS `mv` does not overwrite an existing destination file.
+	//    `mv` uses Makera load framing (PTYPE_LOAD_FINISH / PTYPE_LOAD_ERROR).
 	emit(FirmwarePhaseSwapping, 0)
-	m.bestEffortRemoveSD(FirmwareBackupPath)
-	if err := m.moveSD(FirmwareTargetPath, FirmwareBackupPath); err != nil {
+	m.bestEffortRemoveSDLocked(FirmwareBackupPath)
+	if err := m.moveSDLocked(FirmwareTargetPath, FirmwareBackupPath); err != nil {
 		m.Logf("warn", "firmware swap: move %s -> %s skipped (%v)", FirmwareTargetPath, FirmwareBackupPath, err)
 	}
-	if err := m.moveSD(FirmwareStagingPath, FirmwareTargetPath); err != nil {
+	if err := m.moveSDLocked(FirmwareStagingPath, FirmwareTargetPath); err != nil {
 		return "", fmt.Errorf("swap %s -> %s: %w", FirmwareStagingPath, FirmwareTargetPath, err)
 	}
 	emit(FirmwarePhaseSwapping, 100)
 
 	if !opts.Reset {
-		return m.Snapshot().FirmwareVersion, nil
+		// Not yet rebooted/flashed, so leave newVersion empty.
+		return "", nil
 	}
 
-	// 4. Issue `reset` and wait for reconnect + new firmware version.
+	// 4. Issue `reset`, wait past the firmware's 3s reset delay + bootloader window,
+	//    then reconnect and actively verify `version` + `?` status respond.
 	emit(FirmwarePhaseResetting, 0)
-	m.opMu.Lock()
 	_, _ = m.execCommandLocked("reset", 1000*time.Millisecond)
-	m.opMu.Unlock()
+	releaseOwner()
+
 	emit(FirmwarePhaseReconnecting, 0)
 	_ = m.Close()
+
+	postDelay := opts.PostResetDelay
+	if postDelay <= 0 {
+		postDelay = defaultPostResetDelay
+	}
+	time.Sleep(postDelay)
 
 	waitDur := opts.ReconnectTimeout
 	if waitDur <= 0 {
@@ -227,64 +275,83 @@ func (m *Manager) InstallFirmware(
 		lastErr = m.Connect(ctx)
 		cancel()
 		if lastErr == nil {
-			ver := m.Snapshot().FirmwareVersion
-			emit(FirmwarePhaseDone, 100)
-			return ver, nil
+			// FTDI USB tty never vanishes during LPC1768 reboot, and Connect() tolerates
+			// probe failures — actively verify the new firmware responds to `version` and `?`.
+			ver := m.verifyFirmwareAlive()
+			if ver != "" {
+				if err := m.PollStatus(); err == nil {
+					emit(FirmwarePhaseDone, 100)
+					return ver, nil
+				} else {
+					lastErr = err
+				}
+			} else {
+				lastErr = errors.New("firmware did not answer version query after reset")
+			}
+			_ = m.Close()
 		}
 		time.Sleep(500 * time.Millisecond)
 	}
 	return "", fmt.Errorf("firmware flashed to %s, but reconnect timed out after %s: %w", FirmwareTargetPath, waitDur, lastErr)
 }
 
-func (m *Manager) uploadRawSD(target string, data []byte, onProgress func(sent, total int)) error {
-	if err := m.checkNotHeld(); err != nil {
-		return err
-	}
+func (m *Manager) verifyFirmwareAlive() string {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	if err := m.checkWritable(); err != nil {
-		return err
+		return ""
 	}
-	m.mu.Lock()
-	m.owner = OwnerTransfer
-	m.mu.Unlock()
-	defer func() {
-		m.drainAndResetLocked()
-		m.mu.Lock()
-		if m.owner == OwnerTransfer {
-			m.owner = OwnerBridge
+	lines, err := m.execCommandLocked("version", 1500*time.Millisecond)
+	if err != nil {
+		return ""
+	}
+	for _, l := range lines {
+		l = strings.TrimSpace(l)
+		if l == "" {
+			continue
 		}
-		m.mu.Unlock()
-	}()
+		if idx := strings.Index(strings.ToLower(l), "version"); idx >= 0 {
+			rest := strings.TrimSpace(l[idx+len("version"):])
+			rest = strings.TrimLeft(rest, ":= ")
+			if rest != "" {
+				return rest
+			}
+		}
+		return l
+	}
+	return ""
+}
 
+func (m *Manager) uploadRawSDLocked(target string, data []byte, onProgress func(sent, total int)) error {
 	if _, err := m.tr.Write(m.session.EncodeFileCommand("upload " + protocol.EscapePath(target))); err != nil {
 		return err
 	}
 	_, err := xmodem.SendFramed(m.tr, data, onProgress)
+	m.drainAndResetLocked()
 	return err
 }
 
-func (m *Manager) moveSD(src, dst string) error {
-	cmd := "mv " + protocol.EscapePath(src) + " " + protocol.EscapePath(dst)
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-	if err := m.checkWritable(); err != nil {
-		return err
+func (m *Manager) downloadRawSDLocked(target string) ([]byte, error) {
+	if _, err := m.tr.Write(m.session.EncodeFileCommand("download " + protocol.EscapePath(target))); err != nil {
+		return nil, err
 	}
-	lines, err := m.execCommandLocked(cmd, 2500*time.Millisecond)
+	var buf bytes.Buffer
+	_, _, err := xmodem.RecvFramedIfModified(m.tr, &buf, "", nil)
+	m.drainAndResetLocked()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return checkFirmwareLinesError("move", lines)
+	return buf.Bytes(), nil
 }
 
-func (m *Manager) bestEffortRemoveSD(target string) {
+func (m *Manager) moveSDLocked(src, dst string) error {
+	cmd := "mv " + protocol.EscapePath(src) + " " + protocol.EscapePath(dst)
+	_, err := m.execLoadCommandLocked(cmd, 2500*time.Millisecond)
+	return err
+}
+
+func (m *Manager) bestEffortRemoveSDLocked(target string) {
 	cmd := "rm " + protocol.EscapePath(target) + " -e"
-	m.opMu.Lock()
-	defer m.opMu.Unlock()
-	if err := m.checkWritable(); err != nil {
-		return
-	}
 	_, _ = m.execCommandLocked(cmd, 1500*time.Millisecond)
 }
 
@@ -360,9 +427,7 @@ func (s *FirmwareUpdateStore) RunSync(mgr *Manager, backups *BackupStore, data [
 	if err != nil {
 		return FirmwareUpdateRecord{}, err
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
-	s.run(mgr, backups, rec.ID, cp, opts)
+	s.run(mgr, backups, rec.ID, data, opts)
 	final, _ := s.Get(rec.ID)
 	if final.Status == FirmwareStatusFailed {
 		return final, errors.New(final.Error)

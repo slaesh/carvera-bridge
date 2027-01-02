@@ -139,7 +139,7 @@ func TestFirmwareUpdateSafeModeChecksumAndAsyncLifecycle(t *testing.T) {
 		t.Fatalf("expected /sd/firmware.new to be moved away")
 	}
 
-	// 4. Synchronous update (async=false, backup=false, reset=false) returns 200 OK.
+	// 4. Synchronous update (async=false, backup=false, reset=false) returns 200 OK with empty newVersion.
 	fw2 := []byte("SECOND-FIRMWARE-BYTES-0002")
 	res = doReq(http.MethodPost, "/api/v1/firmware/update?confirm=true&async=false&backup=false&reset=false", fw2)
 	if res.Code != http.StatusOK {
@@ -152,8 +152,31 @@ func TestFirmwareUpdateSafeModeChecksumAndAsyncLifecycle(t *testing.T) {
 	if syncJob.Status != generated.Completed || !syncJob.Verified {
 		t.Fatalf("expected completed+verified sync job, got %+v", syncJob)
 	}
+	if syncJob.NewVersion != nil && *syncJob.NewVersion != "" {
+		t.Fatalf("expected empty newVersion when reset=false, got %q", *syncJob.NewVersion)
+	}
 
-	// 5. List endpoint returns both jobs (newest first).
+	// 5. Empty payload -> 400, > 1 MiB -> 413.
+	if r := doReq(http.MethodPost, "/api/v1/firmware/update?confirm=true", nil); r.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for empty firmware payload, got %d", r.Code)
+	}
+	oversized := bytes.Repeat([]byte{0xAA}, machine.MaxFirmwareBytes+1)
+	if r := doReq(http.MethodPost, "/api/v1/firmware/update?confirm=true", oversized); r.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized firmware payload, got %d", r.Code)
+	}
+
+	// 6. Machine not Idle (Run) -> 409.
+	if _, err := mgr.SendMDI("play /sd/gcodes/dummy.nc"); err != nil {
+		t.Fatalf("mock play: %v", err)
+	}
+	if err := mgr.PollStatus(); err != nil {
+		t.Fatalf("poll Run status: %v", err)
+	}
+	if r := doReq(http.MethodPost, "/api/v1/firmware/update?confirm=true", fw2); r.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when machine is not Idle, got %d (%s)", r.Code, r.Body.String())
+	}
+
+	// 7. List endpoint returns both jobs (newest first).
 	listRes := doReq(http.MethodGet, "/api/v1/firmware/updates", nil)
 	if listRes.Code != http.StatusOK {
 		t.Fatalf("expected 200 for list, got %d", listRes.Code)
