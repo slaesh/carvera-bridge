@@ -554,6 +554,8 @@ paths:
           $ref: "#/components/responses/ConflictResponse"
         "413":
           $ref: "#/components/responses/ErrorResponse"
+        "500":
+          $ref: "#/components/responses/ErrorResponse"
         "503":
           $ref: "#/components/responses/UnavailableResponse"
 

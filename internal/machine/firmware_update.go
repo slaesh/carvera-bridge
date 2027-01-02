@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
 	"strings"
 	"sync"
 	"time"
@@ -195,6 +194,8 @@ func (m *Manager) InstallFirmware(
 	defer releaseOwner()
 
 	// 1. Upload to staging path (/sd/firmware.new)
+	m.Logf("info", "firmware update: uploading %d bytes (md5=%s, sha256=%s) to %s", len(data), md5Hex, shaHex[:12], FirmwareStagingPath)
+	tUpload := time.Now()
 	emit(FirmwarePhaseUploading, 0)
 	if err := m.uploadRawSDLocked(FirmwareStagingPath, data, func(sent, total int) {
 		pct := 0
@@ -206,14 +207,19 @@ func (m *Manager) InstallFirmware(
 		}
 		emit(FirmwarePhaseUploading, pct)
 	}); err != nil {
+		m.Logf("error", "firmware update: upload to %s failed after %s: %v", FirmwareStagingPath, time.Since(tUpload).Round(time.Millisecond), err)
 		return "", fmt.Errorf("upload %s: %w", FirmwareStagingPath, err)
 	}
+	m.Logf("info", "firmware update: upload to %s finished in %s", FirmwareStagingPath, time.Since(tUpload).Round(time.Millisecond))
 
 	// 2. Read back /sd/firmware.new and verify exact bytes + hashes.
 	//    Never touch /sd/firmware.bin if verification fails.
+	m.Logf("info", "firmware update: reading back %s for verification", FirmwareStagingPath)
+	tVerify := time.Now()
 	emit(FirmwarePhaseVerifying, 0)
 	readBack, err := m.downloadRawSDLocked(FirmwareStagingPath)
 	if err != nil {
+		m.Logf("error", "firmware update: read-back of %s failed (%v); removing staging file", FirmwareStagingPath, err)
 		m.bestEffortRemoveSDLocked(FirmwareStagingPath)
 		return "", fmt.Errorf("read-back %s: %w", FirmwareStagingPath, err)
 	}
@@ -222,6 +228,7 @@ func (m *Manager) InstallFirmware(
 	rbSHASum := sha256.Sum256(readBack)
 	rbSHA := hex.EncodeToString(rbSHASum[:])
 	if len(readBack) != len(data) || !bytes.Equal(readBack, data) || rbMD5 != md5Hex || rbSHA != shaHex {
+		m.Logf("error", "firmware update: verification MISMATCH (uploaded %dB md5=%s != read-back %dB md5=%s); removing %s", len(data), md5Hex, len(readBack), rbMD5, FirmwareStagingPath)
 		m.bestEffortRemoveSDLocked(FirmwareStagingPath)
 		return "", fmt.Errorf("%w: uploaded %dB (md5=%s) != read-back %dB (md5=%s)",
 			ErrFirmwareVerify, len(data), md5Hex, len(readBack), rbMD5)
@@ -230,21 +237,26 @@ func (m *Manager) InstallFirmware(
 		onVerified(true)
 	}
 	emit(FirmwarePhaseVerifying, 100)
+	m.Logf("info", "firmware update: verification OK (%d bytes, md5=%s, took %s)", len(readBack), rbMD5, time.Since(tVerify).Round(time.Millisecond))
 
 	// 3. Swap: remove old .old, move current firmware.bin -> firmware.old, move firmware.new -> firmware.bin.
 	//    Smoothieware FATFS `mv` does not overwrite an existing destination file.
 	//    `mv` uses Makera load framing (PTYPE_LOAD_FINISH / PTYPE_LOAD_ERROR).
 	emit(FirmwarePhaseSwapping, 0)
+	m.Logf("info", "firmware update: swapping files (rm %s, mv %s -> %s, mv %s -> %s)", FirmwareBackupPath, FirmwareTargetPath, FirmwareBackupPath, FirmwareStagingPath, FirmwareTargetPath)
 	m.bestEffortRemoveSDLocked(FirmwareBackupPath)
 	if err := m.moveSDLocked(FirmwareTargetPath, FirmwareBackupPath); err != nil {
 		m.Logf("warn", "firmware swap: move %s -> %s skipped (%v)", FirmwareTargetPath, FirmwareBackupPath, err)
 	}
 	if err := m.moveSDLocked(FirmwareStagingPath, FirmwareTargetPath); err != nil {
+		m.Logf("error", "firmware update: swap %s -> %s failed: %v", FirmwareStagingPath, FirmwareTargetPath, err)
 		return "", fmt.Errorf("swap %s -> %s: %w", FirmwareStagingPath, FirmwareTargetPath, err)
 	}
 	emit(FirmwarePhaseSwapping, 100)
+	m.Logf("info", "firmware update: swap complete (%s is now staged for flashing)", FirmwareTargetPath)
 
 	if !opts.Reset {
+		m.Logf("info", "firmware update: reset=false; reboot manually to flash %s", FirmwareTargetPath)
 		// Not yet rebooted/flashed, so leave newVersion empty.
 		return "", nil
 	}
@@ -252,6 +264,7 @@ func (m *Manager) InstallFirmware(
 	// 4. Issue `reset`, wait past the firmware's 3s reset delay + bootloader window,
 	//    then reconnect and actively verify `version` + `?` status respond.
 	emit(FirmwarePhaseResetting, 0)
+	m.Logf("info", "firmware update: sending reset command")
 	_, _ = m.execCommandLocked("reset", 1000*time.Millisecond)
 	releaseOwner()
 
@@ -262,15 +275,18 @@ func (m *Manager) InstallFirmware(
 	if postDelay <= 0 {
 		postDelay = defaultPostResetDelay
 	}
-	time.Sleep(postDelay)
-
 	waitDur := opts.ReconnectTimeout
 	if waitDur <= 0 {
 		waitDur = defaultReconnectWait
 	}
+	m.Logf("info", "firmware update: waiting %s for reset/bootloader before reconnecting (timeout=%s)", postDelay, waitDur)
+	time.Sleep(postDelay)
+
 	deadline := time.Now().Add(waitDur)
+	attempt := 0
 	var lastErr error
 	for time.Now().Before(deadline) {
+		attempt++
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		lastErr = m.Connect(ctx)
 		cancel()
@@ -280,6 +296,7 @@ func (m *Manager) InstallFirmware(
 			ver := m.verifyFirmwareAlive()
 			if ver != "" {
 				if err := m.PollStatus(); err == nil {
+					m.Logf("info", "firmware update: reconnected after reset on attempt %d (fw=%s)", attempt, ver)
 					emit(FirmwarePhaseDone, 100)
 					return ver, nil
 				} else {
@@ -290,8 +307,12 @@ func (m *Manager) InstallFirmware(
 			}
 			_ = m.Close()
 		}
+		if attempt == 1 || attempt%5 == 0 {
+			m.Logf("info", "firmware update: reconnect attempt %d waiting (%v)", attempt, lastErr)
+		}
 		time.Sleep(500 * time.Millisecond)
 	}
+	m.Logf("error", "firmware update: reconnect timed out after %s (%d attempts): %v", waitDur, attempt, lastErr)
 	return "", fmt.Errorf("firmware flashed to %s, but reconnect timed out after %s: %w", FirmwareTargetPath, waitDur, lastErr)
 }
 
@@ -310,14 +331,19 @@ func (m *Manager) verifyFirmwareAlive() string {
 		if l == "" {
 			continue
 		}
+		ver := l
 		if idx := strings.Index(strings.ToLower(l), "version"); idx >= 0 {
 			rest := strings.TrimSpace(l[idx+len("version"):])
 			rest = strings.TrimLeft(rest, ":= ")
 			if rest != "" {
-				return rest
+				ver = rest
 			}
 		}
-		return l
+		// Keep /api/v1/info immediately consistent after reboot.
+		m.mu.Lock()
+		m.fwVer = ver
+		m.mu.Unlock()
+		return ver
 	}
 	return ""
 }
@@ -441,15 +467,20 @@ func (s *FirmwareUpdateStore) run(mgr *Manager, backups *BackupStore, id string,
 	})
 
 	var runErr error
+	prevVer := mgr.Snapshot().FirmwareVersion
+	mgr.Logf("info", "firmware update job %s started (size=%d, backup=%t, reset=%t, previousVersion=%q)", id, len(data), opts.Backup, opts.Reset, prevVer)
 	if opts.Backup && backups != nil {
 		s.update(id, func(r *FirmwareUpdateRecord) {
 			r.Phase = FirmwarePhaseBackup
 			r.ProgressPct = 0
 		})
+		mgr.Logf("info", "firmware update job %s: creating pre-update backup", id)
 		bkp, err := backups.RunSync(mgr)
 		if err != nil {
 			runErr = fmt.Errorf("pre-update backup failed: %w", err)
+			mgr.Logf("error", "firmware update job %s: %v", id, runErr)
 		} else {
+			mgr.Logf("info", "firmware update job %s: pre-update backup completed (%s, %d bytes)", id, bkp.ID, bkp.SizeBytes)
 			s.update(id, func(r *FirmwareUpdateRecord) {
 				r.BackupJobID = bkp.ID
 			})
@@ -488,14 +519,14 @@ func (s *FirmwareUpdateStore) run(mgr *Manager, backups *BackupStore, id string,
 		rec.Status = FirmwareStatusFailed
 		rec.Phase = FirmwarePhaseFailed
 		rec.Error = runErr.Error()
-		log.Printf("firmware update job %s failed: %v", id, runErr)
+		mgr.Logf("error", "firmware update job %s failed: %v", id, runErr)
 		return
 	}
 	rec.Status = FirmwareStatusCompleted
 	rec.Phase = FirmwarePhaseDone
 	rec.NewVersion = newVer
 	rec.ProgressPct = 100
-	log.Printf("firmware update job %s completed (%d bytes, md5=%s, newVersion=%q)", id, rec.SizeBytes, rec.MD5, rec.NewVersion)
+	mgr.Logf("info", "firmware update job %s completed (%d bytes, md5=%s, newVersion=%q, backup=%q)", id, rec.SizeBytes, rec.MD5, rec.NewVersion, rec.BackupJobID)
 }
 
 func (s *FirmwareUpdateStore) update(id string, fn func(r *FirmwareUpdateRecord)) {
