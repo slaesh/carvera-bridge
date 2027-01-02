@@ -95,7 +95,7 @@ func TestFirmwareUpdateSafeModeChecksumAndAsyncLifecycle(t *testing.T) {
 		t.Fatalf("expected non-empty job id")
 	}
 
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		g := doReq(http.MethodGet, "/api/v1/firmware/updates/"+job.Id, nil)
 		if g.Code != http.StatusOK {

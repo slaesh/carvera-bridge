@@ -41,7 +41,7 @@ const (
 	MaxFirmwareBytes = 1 << 20
 
 	maxStoredFirmwareJobs = 20
-	defaultPostResetDelay = 5 * time.Second
+	defaultPostResetDelay = 8 * time.Second
 	defaultReconnectWait  = 60 * time.Second
 )
 
@@ -331,19 +331,20 @@ func (m *Manager) verifyFirmwareAlive() string {
 		if l == "" {
 			continue
 		}
-		ver := l
-		if idx := strings.Index(strings.ToLower(l), "version"); idx >= 0 {
-			rest := strings.TrimSpace(l[idx+len("version"):])
-			rest = strings.TrimLeft(rest, ":= ")
-			if rest != "" {
-				ver = rest
-			}
+		lower := strings.ToLower(l)
+		if !strings.HasPrefix(lower, "version") {
+			continue
+		}
+		rest := strings.TrimSpace(l[len("version"):])
+		rest = strings.TrimLeft(rest, ":= ")
+		if rest == "" {
+			continue
 		}
 		// Keep /api/v1/info immediately consistent after reboot.
 		m.mu.Lock()
-		m.fwVer = ver
+		m.fwVer = rest
 		m.mu.Unlock()
-		return ver
+		return rest
 	}
 	return ""
 }
@@ -462,6 +463,11 @@ func (s *FirmwareUpdateStore) RunSync(mgr *Manager, backups *BackupStore, data [
 }
 
 func (s *FirmwareUpdateStore) run(mgr *Manager, backups *BackupStore, id string, data []byte, opts FirmwareUpdateOptions) {
+	defer func() {
+		s.mu.Lock()
+		s.running = false
+		s.mu.Unlock()
+	}()
 	s.update(id, func(r *FirmwareUpdateRecord) {
 		r.Status = FirmwareStatusRunning
 	})
@@ -509,7 +515,6 @@ func (s *FirmwareUpdateStore) run(mgr *Manager, backups *BackupStore, id string,
 	finished := time.Now().UTC()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.running = false
 	rec, ok := s.jobs[id]
 	if !ok {
 		return
