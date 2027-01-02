@@ -631,6 +631,22 @@ func (m *Manager) pollDiagnoseLocked() {
 	}
 }
 
+func isMotionMDICmd(cmd string) bool {
+	for _, rawTok := range strings.Fields(strings.ToUpper(strings.TrimSpace(cmd))) {
+		switch rawTok {
+		case "G90", "G91", "G53", "G20", "G21":
+			continue
+		case "G0", "G00", "G1", "G01", "G2", "G02", "G3", "G03", "G28", "$H":
+			return true
+		}
+		if strings.HasPrefix(rawTok, "G38.") || (len(rawTok) >= 2 && rawTok[0] == 'T' && rawTok[1] >= '0' && rawTok[1] <= '9') {
+			return true
+		}
+		return false
+	}
+	return false
+}
+
 func (m *Manager) SendMDI(cmd string) ([]string, error) {
 	if err := ValidateMDICommand(cmd, m.safeMode); err != nil {
 		return nil, err
@@ -643,7 +659,11 @@ func (m *Manager) SendMDI(cmd string) ([]string, error) {
 	}
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
-	lines, err := m.execCommandLocked(cmd, 1500*time.Millisecond)
+	wait := 1500 * time.Millisecond
+	if isMotionMDICmd(cmd) {
+		wait = 250 * time.Millisecond
+	}
+	lines, err := m.execCommandLocked(cmd, wait)
 	if err == nil && isPeripheralToggleCmd(cmd) {
 		m.pollDiagnoseLocked()
 	}
