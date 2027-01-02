@@ -243,7 +243,12 @@ func EvaluateFeatures(fwRaw string, overrides map[string]FeatureOverride, multip
 		),
 		FeatureMultiplexRelay: FeatureStatus{
 			Enabled: multiplexEnabled,
-			Source:  "default",
+			Source: func() string {
+				if multiplexEnabled {
+					return "config"
+				}
+				return "default"
+			}(),
 		},
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -164,14 +165,22 @@ func main() {
 
 	var relaySrv *relay.Server
 	if *relayAddr != "" {
+		mode := strings.ToLower(strings.TrimSpace(*relayMode))
+		if mode != "" && mode != relay.ModeExclusive && mode != relay.ModeMultiplex {
+			log.Fatalf("invalid CARVERA_RELAY_MODE %q: expected %q or %q", *relayMode, relay.ModeExclusive, relay.ModeMultiplex)
+		}
 		udpPort := 0
 		if *advertiseIP != "" {
 			udpPort = 3333
 		}
 		relaySrv = relay.NewServer(mgr, *relayAddr, *beaconName, *advertiseIP, udpPort)
-		relaySrv.SetMode(*relayMode, *relayMaxClients)
+		relaySrv.SetMode(mode, *relayMaxClients)
 		go func() {
-			log.Printf("TCP controller relay listening on %s (mode=%s, maxClients=%d)", *relayAddr, relaySrv.Mode(), *relayMaxClients)
+			if relaySrv.Mode() == relay.ModeMultiplex {
+				log.Printf("TCP controller relay listening on %s (mode=%s, maxClients=%d)", *relayAddr, relaySrv.Mode(), relaySrv.MaxClients())
+			} else {
+				log.Printf("TCP controller relay listening on %s (mode=%s)", *relayAddr, relaySrv.Mode())
+			}
 			if err := relaySrv.Run(ctx); err != nil {
 				log.Printf("relay error: %v", err)
 			}

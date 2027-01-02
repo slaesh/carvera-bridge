@@ -67,6 +67,9 @@ func (s *Server) SetMode(mode string, maxClients int) {
 // Mode returns the active relay operating mode.
 func (s *Server) Mode() string { return s.mode }
 
+// MaxClients returns the effective maximum concurrent client count for multiplex mode.
+func (s *Server) MaxClients() int { return s.maxClients }
+
 func (s *Server) ClientCount() int { return int(s.clients.Load()) }
 
 func (s *Server) Run(ctx context.Context) error {
